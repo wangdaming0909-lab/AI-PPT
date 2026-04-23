@@ -1,0 +1,7 @@
+node_modules
+.next
+.codex-build
+artifacts
+*.log
+tsconfig.tsbuildinfo
+.env.local
