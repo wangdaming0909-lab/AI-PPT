@@ -5,8 +5,10 @@ import { modelOptionGroups } from "../lib/ai/models";
 import type { GenerateResponse, GenerationLogEntry, UploadDocumentResponse } from "../lib/types";
 
 type FormState = {
+  subject: "chinese" | "math" | "english" | "physics" | "chemistry" | "biology" | "politics" | "history" | "geography";
   layoutModel: string;
   layoutMode: "layout_only";
+  designProfile: "classroom" | "faithful";
   preserveMode: "strict";
   preserveReadingOrder: true;
   enforceGlobalBodyFont: true;
@@ -16,8 +18,10 @@ type FormState = {
 };
 
 const defaultFormState: FormState = {
+  subject: "chemistry",
   layoutModel: "qwen-plus",
   layoutMode: "layout_only",
+  designProfile: "classroom",
   preserveMode: "strict",
   preserveReadingOrder: true,
   enforceGlobalBodyFont: true,
@@ -82,8 +86,10 @@ export default function HomePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           fileId: uploadResult.fileId,
+          subject: formState.subject,
           layoutModel: formState.layoutModel,
           layoutMode: formState.layoutMode,
+          designProfile: formState.designProfile,
           preserveMode: formState.preserveMode,
           preserveReadingOrder: formState.preserveReadingOrder,
           enforceGlobalBodyFont: formState.enforceGlobalBodyFont,
@@ -109,10 +115,7 @@ export default function HomePage() {
     <main className="page-shell">
       <section className="hero">
         <h1>文档保真转可编辑 PPT</h1>
-        <p>
-          上传 `docx / pdf / html / txt` 后，系统会尽量保持原始内容与阅读顺序，把文字和简单表格转成可编辑 PPT，
-          复杂图表与版式区域优先保留为图片。大模型只负责分页与模板选择，不改写内容。
-        </p>
+        <p>上传教案后，系统会尽量保留原始内容与阅读顺序，把正文和简单表格转成可编辑 PPT，并显示本次是否真的使用了大模型分页。</p>
       </section>
 
       <div className="workspace">
@@ -120,7 +123,7 @@ export default function HomePage() {
           <div className="panel-inner">
             <div className="section-title">
               <h2>生成设置</h2>
-              <span>保留接近 AI codex 的交互，但只保留保真转制所需的关键参数。</span>
+              <span>先聚焦保真生成和分页诊断，方便你直接判断这次结果是不是模型分页。</span>
             </div>
 
             <form onSubmit={runGeneration}>
@@ -131,11 +134,37 @@ export default function HomePage() {
                 </div>
 
                 <div className="field">
+                  <label htmlFor="subject">学科</label>
+                  <select
+                    id="subject"
+                    value={formState.subject}
+                    onChange={(event) =>
+                      setFormState((current) => ({
+                        ...current,
+                        subject: event.target.value as FormState["subject"]
+                      }))
+                    }
+                    disabled={busy}
+                  >
+                    <option value="chinese">语文</option>
+                    <option value="math">数学</option>
+                    <option value="english">英语</option>
+                    <option value="physics">物理</option>
+                    <option value="chemistry">化学</option>
+                    <option value="biology">生物</option>
+                    <option value="politics">政治</option>
+                    <option value="history">历史</option>
+                    <option value="geography">地理</option>
+                  </select>
+                </div>
+
+                <div className="field">
                   <label htmlFor="layoutModel">布局模型</label>
                   <select
                     id="layoutModel"
                     value={formState.layoutModel}
                     onChange={(event) => setFormState((current) => ({ ...current, layoutModel: event.target.value }))}
+                    disabled={busy}
                   >
                     {modelOptionGroups.map((group) => (
                       <optgroup key={group.label} label={group.label}>
@@ -193,13 +222,12 @@ export default function HomePage() {
               </div>
 
               <div className="hint-box">
-                <strong>当前首版规则</strong>
+                <strong>当前规则</strong>
                 <div className="pill-row">
                   <span className="pill">内容不改写</span>
-                  <span className="pill">阅读顺序不重排</span>
-                  <span className="pill">正文全局 12pt</span>
-                  <span className="pill">图表优先承担缩放</span>
-                  <span className="pill">只有真实放不下才拆页</span>
+                  <span className="pill">阅读顺序优先</span>
+                  <span className="pill">化学链路优先保可编辑</span>
+                  <span className="pill">前端显示分页来源</span>
                 </div>
               </div>
 
@@ -233,7 +261,7 @@ export default function HomePage() {
             <div className="panel-inner">
               <div className="section-title">
                 <h2>状态与结果</h2>
-                <span>上传、生成、下载和保真诊断都在这里查看。</span>
+                <span>这里会显示上传状态、分页来源、下载入口和保真诊断。</span>
               </div>
 
               <div className="result-card">
@@ -254,6 +282,11 @@ export default function HomePage() {
                     <p>
                       已生成任务 `{response.taskId}`，共处理 {response.fidelityReport.totalBlocks} 个源块。
                     </p>
+                    <p>
+                      分页来源：{response.pagination.source === "ai" ? "大模型" : "确定性回退"}
+                      {response.pagination.aiAccepted ? "，AI 结果已采纳" : "，当前未采纳 AI 结果"}
+                    </p>
+                    {response.pagination.fallbackReason ? <p>回退原因：`{response.pagination.fallbackReason}`</p> : null}
                     <div className="download-links">
                       <a className="download-link" href={response.artifactUrls.pptx} target="_blank" rel="noreferrer">
                         <span>PPT 下载</span>
@@ -282,31 +315,33 @@ export default function HomePage() {
                     </div>
                   </>
                 ) : (
-                  <p>生成后这里会显示 PPT、解析结果、布局计划和保真报告下载入口。</p>
+                  <p>生成后这里会显示 PPT、解析结果、布局计划和分页来源。</p>
                 )}
               </div>
 
               <div className="result-card">
-                <h3>保真检查</h3>
+                <h3>保真检测</h3>
                 {response ? (
                   <div>
                     <p>
-                      缺失块 {response.fidelityReport.missingBlockIds.length} 个，重复块 {response.fidelityReport.duplicateBlockIds.length} 个，
-                      顺序保真 {response.fidelityReport.readingOrderPreserved ? "通过" : "异常"}，
-                      布局校验 {response.layoutValidation.valid ? "通过" : "失败"}。
+                      当前分页判断：{response.pagination.source === "ai" ? "大模型分页" : "确定性分页"}
+                      {response.pagination.fallbackReason ? `，原因 ${response.pagination.fallbackReason}` : ""}
                     </p>
                     <p>
-                      正文字号 {response.fidelityReport.fontConsistencyPreserved ? "全局一致" : "存在异常"}，
+                      缺失块 {response.fidelityReport.missingBlockIds.length} 个，重复块 {response.fidelityReport.duplicateBlockIds.length} 个，阅读顺序{" "}
+                      {response.fidelityReport.readingOrderPreserved ? "通过" : "异常"}，布局校验{" "}
+                      {response.layoutValidation.valid ? "通过" : "失败"}。
+                    </p>
+                    <p>
                       合页尝试 {response.fidelityReport.mergeStats.attempted} 次，成功 {response.fidelityReport.mergeStats.succeeded} 次。
                     </p>
                     <p>
-                      视觉最小尺寸拆页 {response.fidelityReport.mergeStats.splitDueToVisualMinSize} 次，
-                      真实溢出拆页 {response.fidelityReport.mergeStats.splitDueToTrueOverflow} 次，
-                      字号下限拆页 {response.fidelityReport.mergeStats.splitDueToFontFloor} 次。
+                      视觉最小尺寸拆页 {response.fidelityReport.mergeStats.splitDueToVisualMinSize} 次，真实溢出拆页{" "}
+                      {response.fidelityReport.mergeStats.splitDueToTrueOverflow} 次，字号下限拆页 {response.fidelityReport.mergeStats.splitDueToFontFloor} 次。
                     </p>
                   </div>
                 ) : (
-                  <p>生成后会显示顺序保真、字号一致性、合页结果和拆页原因。</p>
+                  <p>生成后会显示分页来源、保真状态和拆分页原因。</p>
                 )}
               </div>
             </div>

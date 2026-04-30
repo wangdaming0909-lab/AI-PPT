@@ -38,7 +38,19 @@ export async function saveLogs(taskId: string, entries: GenerationLogEntry[]) {
 
 export async function saveUploadedFile(fileName: string, content: Buffer) {
   await ensureDir(uploadDir);
-  const safeName = safeFileName(fileName) || "document.bin";
+  const originalExt = path.extname(fileName).toLowerCase();
+  const sanitizedName = safeFileName(fileName);
+  const safeName = sanitizedName
+    ? sanitizedName.startsWith(".")
+      ? `document${sanitizedName}`
+      : path.extname(sanitizedName)
+        ? sanitizedName
+        : originalExt
+          ? `${sanitizedName}${originalExt}`
+          : sanitizedName
+    : originalExt
+      ? `document${originalExt}`
+      : "document.bin";
   const fileId = `${Date.now()}_${safeName}`;
   const targetPath = path.join(uploadDir, fileId);
   await writeFile(targetPath, content);

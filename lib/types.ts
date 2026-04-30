@@ -42,6 +42,7 @@ export const semanticRoleSchema = z.enum([
   "general"
 ]);
 export const visualWeightSchema = z.enum(["none", "light", "medium", "heavy"]);
+export const titleKindSchema = z.enum(["structural", "cue"]);
 export const templateIdSchema = z.enum([
   "titleThenBody",
   "titleThenTable",
@@ -51,7 +52,26 @@ export const templateIdSchema = z.enum([
   "titleThenTableCompact",
   "titleThenVisualCompact",
   "stackedReadingOrderCompact",
-  "visualOnlyPage"
+  "visualOnlyPage",
+  "sectionCover",
+  "objectiveCards",
+  "twoColumnVisualFocus",
+  "tableFocus",
+  "practiceBoard",
+  "summaryBoard"
+]);
+
+export const designProfileSchema = z.enum(["faithful", "classroom"]);
+export const subjectSchema = z.enum([
+  "chinese",
+  "math",
+  "english",
+  "physics",
+  "chemistry",
+  "biology",
+  "politics",
+  "history",
+  "geography"
 ]);
 
 export const frameSchema = z.object({
@@ -78,6 +98,35 @@ export const tableContentSchema = z.object({
   rows: z.array(z.array(z.string())).default([])
 });
 
+export const formulaContentSchema = z.object({
+  sourceFormat: z.enum(["omml"]),
+  ommlXml: z.string(),
+  textFallback: z.string().default(""),
+  displayMode: z.enum(["inline", "block"]).default("block"),
+  formulaType: z.enum(["math", "chemistry"]).default("math")
+});
+
+export const inlineFormulaSegmentSchema = z.object({
+  kind: z.literal("formula"),
+  text: z.string().default(""),
+  formula: formulaContentSchema
+});
+
+export const inlineImageSegmentSchema = z.object({
+  kind: z.literal("image"),
+  text: z.string().default(""),
+  assetId: z.string(),
+  width: z.number().positive().optional(),
+  height: z.number().positive().optional()
+});
+
+export const inlineTextSegmentSchema = z.object({
+  kind: z.literal("text"),
+  text: z.string().default("")
+});
+
+export const inlineSegmentSchema = z.union([inlineTextSegmentSchema, inlineFormulaSegmentSchema, inlineImageSegmentSchema]);
+
 export const sourceBlockSchema = z.object({
   id: z.string(),
   sourcePage: z.number().int().positive(),
@@ -96,13 +145,17 @@ export const sourceBlockSchema = z.object({
   topicStart: z.boolean().default(false),
   taskLevel: z.number().int().min(0).max(3).default(0),
   visualWeight: visualWeightSchema.default("none"),
+  titleKind: titleKindSchema.optional(),
+  parentHeadingId: z.string().optional(),
   clusterId: z.string().optional(),
   visibility: blockVisibilitySchema.default("student"),
   groupHint: groupHintSchema.default("general"),
   sectionTitle: z.string().optional(),
   parentSectionId: z.string().optional(),
   assetId: z.string().optional(),
-  table: tableContentSchema.optional()
+  table: tableContentSchema.optional(),
+  formula: formulaContentSchema.optional(),
+  inlineSegments: z.array(inlineSegmentSchema).optional()
 });
 
 export const parsedPageSchema = z.object({
@@ -132,8 +185,10 @@ export const generationLogEntrySchema = z.object({
 
 export const generateRequestSchema = z.object({
   fileId: z.string().min(1),
+  subject: subjectSchema.default("chemistry"),
   layoutModel: z.string().default("qwen-plus"),
   layoutMode: z.enum(["layout_only"]).default("layout_only"),
+  designProfile: designProfileSchema.default("classroom"),
   preserveMode: z.enum(["strict"]).default("strict"),
   preserveReadingOrder: z.boolean().default(true),
   enforceGlobalBodyFont: z.boolean().default(true),
@@ -158,6 +213,7 @@ export const aiPlannedSlideSchema = z.object({
   slideId: z.string().default(""),
   titleBlockId: z.string().optional(),
   blockIds: z.array(z.string()).default([]),
+  chunkIds: z.array(z.string()).optional(),
   teacherNoteIds: z.array(z.string()).default([]),
   templateId: templateIdSchema.optional(),
   reason: z.string().default("")
@@ -168,12 +224,27 @@ export const aiPagePlanSchema = z.object({
   warnings: z.array(z.string()).default([])
 });
 
+export const aiChunkPlannedSlideSchema = z.object({
+  slideId: z.string().default(""),
+  titleBlockId: z.string().optional(),
+  chunkIds: z.array(z.string()).default([]),
+  teacherNoteIds: z.array(z.string()).default([]),
+  templateId: templateIdSchema.optional(),
+  reason: z.string().default("")
+}).strict();
+
+export const aiChunkPagePlanSchema = z.object({
+  slides: z.array(aiChunkPlannedSlideSchema).default([]),
+  warnings: z.array(z.string()).default([])
+}).strict();
+
 export const layoutSlideSchema = z.object({
   slideId: z.string(),
   order: z.number().int().positive(),
   sourcePage: z.number().int().positive(),
   title: z.string().default(""),
   templateId: templateIdSchema,
+  designProfile: designProfileSchema.default("classroom"),
   placements: z.array(placementSchema).default([]),
   sourceSequence: z.array(z.string()).default([]),
   placementSequence: z.array(z.string()).default([]),
@@ -194,6 +265,11 @@ export const layoutSlideSchema = z.object({
 
 export const layoutPlanSchema = z.object({
   slides: z.array(layoutSlideSchema).default([]),
+  subject: subjectSchema.default("chemistry"),
+  designProfile: designProfileSchema.default("classroom"),
+  paginationSource: z.enum(["ai", "deterministic"]).default("deterministic"),
+  aiPaginationAccepted: z.boolean().default(false),
+  aiPaginationFallbackReason: z.string().optional(),
   typography: z.object({
     bodyFontPt: z.number().min(10).max(18).default(12),
     titleFontPt: z.number().min(14).max(32).default(22),
@@ -276,6 +352,11 @@ export const generateResponseSchema = z.object({
     teacherNotes: z.string()
   }),
   logs: z.array(generationLogEntrySchema).default([]),
+  pagination: z.object({
+    source: z.enum(["ai", "deterministic"]),
+    aiAccepted: z.boolean().default(false),
+    fallbackReason: z.string().optional()
+  }),
   fidelityReport: fidelityReportSchema,
   layoutValidation: layoutValidationSchema
 });
@@ -294,6 +375,8 @@ export type BlockKind = z.infer<typeof blockKindSchema>;
 export type SemanticRole = z.infer<typeof semanticRoleSchema>;
 export type VisualWeight = z.infer<typeof visualWeightSchema>;
 export type TemplateId = z.infer<typeof templateIdSchema>;
+export type DesignProfile = z.infer<typeof designProfileSchema>;
+export type Subject = z.infer<typeof subjectSchema>;
 export type Frame = z.infer<typeof frameSchema>;
 export type DocumentAsset = z.infer<typeof documentAssetSchema>;
 export type SourceBlock = z.infer<typeof sourceBlockSchema>;

@@ -6,8 +6,34 @@ import { buildLayoutPlan } from "../layout/plan";
 import { TaskLogger } from "../logger";
 import { exportLayoutPlanToPptx } from "../ppt/export";
 import { ensureDir, getTaskDir, loadUploadedFile, saveJsonArtifact, saveLogs } from "../storage";
-import { GenerateRequest, GenerateResponse, generateRequestSchema } from "../types";
+import { DocumentParseResult, GenerateRequest, GenerateResponse, generateRequestSchema } from "../types";
 import { createTaskId } from "../utils";
+
+function normalizeFormulaTypesForSubject(parseResult: DocumentParseResult, subject: GenerateRequest["subject"]) {
+  if (subject !== "math") {
+    return parseResult;
+  }
+
+  return {
+    ...parseResult,
+    blocks: parseResult.blocks.map((block) => ({
+      ...block,
+      formula: block.formula ? { ...block.formula, formulaType: "math" as const } : undefined,
+      inlineSegments: block.inlineSegments?.map((segment) =>
+        segment.kind === "formula"
+          ? {
+              ...segment,
+              formula: { ...segment.formula, formulaType: "math" as const }
+            }
+          : segment
+      )
+    }))
+  };
+}
+
+export const __pipelineTestUtils = {
+  normalizeFormulaTypesForSubject
+};
 
 function buildTeacherNotesArtifact(parseResult: Awaited<ReturnType<typeof parseDocument>>, plan: Awaited<ReturnType<typeof buildLayoutPlan>>["plan"]) {
   return {
@@ -40,18 +66,20 @@ export async function runGeneration(requestInput: GenerateRequest): Promise<Gene
     await ensureDir(taskDir);
     logger.info("request", "Received generation request", {
       fileId: request.fileId,
-      layoutModel: request.layoutModel
+      layoutModel: request.layoutModel,
+      subject: request.subject
     });
 
     const uploaded = await loadUploadedFile(request.fileId);
     const fileName = request.fileId.replace(/^\d+_/, "");
     logger.info("upload", "Loaded uploaded document", { fileName });
 
-    const parseResult = await parseDocument({
+    const parsedDocument = await parseDocument({
       filePath: uploaded.targetPath,
       fileName,
       taskDir
     });
+    const parseResult = normalizeFormulaTypesForSubject(parsedDocument, request.subject);
     logger.info("parse", "Document parsed", {
       sourceType: parseResult.sourceType,
       pageCount: parseResult.pages.length,
@@ -100,6 +128,11 @@ export async function runGeneration(requestInput: GenerateRequest): Promise<Gene
         teacherNotes: `/api/tasks/${taskId}/artifacts/teacher-notes.json`
       },
       logs: logger.toJSON(),
+      pagination: {
+        source: plan.paginationSource,
+        aiAccepted: plan.aiPaginationAccepted,
+        ...(plan.aiPaginationFallbackReason ? { fallbackReason: plan.aiPaginationFallbackReason } : {})
+      },
       fidelityReport,
       layoutValidation
     };

@@ -1,7 +1,7 @@
 node_modules
 .next
 .codex-build
-artifacts
+/artifacts/
 *.log
 tsconfig.tsbuildinfo
 .env.local
