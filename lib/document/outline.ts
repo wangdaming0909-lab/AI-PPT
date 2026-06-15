@@ -50,6 +50,37 @@ function displayText(text: string) {
   return String(text ?? "").replace(/\s+/g, " ").trim();
 }
 
+function isMathStageHeadingText(text: string) {
+  const normalized = normalizeOutlineText(text);
+  if (!normalized || normalized.length > 28) {
+    return false;
+  }
+  return /^(?:[一二三四五六七八九十\d]+[、.．]?)?["']?[导思议展评检用]["']?(?:环节|环节设计|教学环节|课堂环节|活动设计|活动|任务|学习任务|设计)?(?:[（(]?\d+\s*(?:min|分钟)[)）]?)?$/.test(normalized);
+}
+
+function isBracketedCueHeadingText(text: string) {
+  const normalized = normalizeOutlineText(text);
+  if (!normalized || normalized.length > 32) {
+    return false;
+  }
+  return /^【[^】]{1,16}】(?:[（(]?\d+\s*(?:min|分钟)[)）]?)?$/.test(normalized);
+}
+
+function shouldPreserveMathTitleStructure(block: SourceBlock) {
+  if (block.visibility !== "student") {
+    return false;
+  }
+  if (block.blockKind === "title" && isMathStageHeadingText(block.rawText)) {
+    return true;
+  }
+  return Boolean(
+    block.blockKind === "title" &&
+      block.semanticRole === "promptTitle" &&
+      (block.parentHeadingId || block.parentSectionId) &&
+      isBracketedCueHeadingText(block.rawText)
+  );
+}
+
 function isChoiceOptionText(text: string) {
   const normalized = normalizeOutlineText(text);
   return /^[A-D][.．、)）]/.test(normalized) || /A[.．、)）].*B[.．、)）].*C[.．、)）].*D[.．、)）]/.test(normalized);
@@ -76,6 +107,28 @@ function isTeacherPromptText(text: string) {
 function isQuestionLikeText(text: string) {
   const normalized = normalizeOutlineText(text);
   return /[？?]|\(\s*\)|（）|____|={2,}|若|已知|求|证明|判断/.test(normalized);
+}
+
+function isEnglishExerciseBodyText(text: string) {
+  const normalized = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  const startsWithExerciseOrdinal =
+    /^[①②③④⑤⑥⑦⑧⑨⑩]/.test(normalized) || /^(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[.．、])/.test(normalized);
+  if (!startsWithExerciseOrdinal) {
+    return false;
+  }
+  const body = normalized
+    .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, "")
+    .replace(/^(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[.．、])\s*/, "");
+  const englishLetterCount = (body.match(/[A-Za-z]/g) ?? []).length;
+  return (
+    englishLetterCount >= 12 &&
+    (/_{2,}|translate|fill in|complete|choose|match|rewrite|answer/i.test(body) ||
+      /[.?!,]/.test(body) ||
+      body.length >= 36)
+  );
 }
 
 function headingPatternKey(text: string) {
@@ -108,6 +161,9 @@ function inferRole(block: SourceBlock, patternKey: string): OutlineRole {
   const text = normalizeOutlineText(block.rawText);
   if (isChoiceOptionText(text)) {
     return "option";
+  }
+  if (isEnglishExerciseBodyText(block.rawText)) {
+    return "example";
   }
   if (isOperationalNoteText(text)) {
     return "operational_note";
@@ -145,6 +201,9 @@ function inferRole(block: SourceBlock, patternKey: string): OutlineRole {
 function isCandidateHeading(block: SourceBlock) {
   const text = normalizeOutlineText(block.rawText);
   if (!text || block.visibility !== "student") {
+    return false;
+  }
+  if (isEnglishExerciseBodyText(block.rawText)) {
     return false;
   }
   return block.blockKind === "title" || block.headingLevel > 0 || block.topicStart || block.semanticRole.endsWith("Title");
@@ -192,7 +251,7 @@ export function buildDocumentOutlineProfile(parseResult: DocumentParseResult): D
     .sort((left, right) => left[1].firstOrder - right[1].firstOrder || left[1].minHeadingLevel - right[1].minHeadingLevel);
   const patternLevels = new Map<string, 1 | 2 | 3>();
   structuralPatterns.forEach(([patternKey, stats], index) => {
-    const inferred = Math.min(clampOutlineLevel(stats.minHeadingLevel || index + 1), clampOutlineLevel(index + 1));
+    const inferred = clampOutlineLevel(Math.min(clampOutlineLevel(stats.minHeadingLevel || index + 1), clampOutlineLevel(index + 1)));
     patternLevels.set(patternKey, inferred);
   });
 
@@ -290,6 +349,24 @@ export function applyDocumentOutlineProfile(parseResult: DocumentParseResult, pr
       const item = itemByBlockId.get(block.id);
       if (!item || block.visibility !== "student") {
         return block;
+      }
+
+      const preserveMathTitle = shouldPreserveMathTitleStructure(block);
+      if (preserveMathTitle && !item.isHeading) {
+        const isStage = isMathStageHeadingText(block.rawText);
+        const outlineLevel = isStage ? 1 : clampOutlineLevel(block.headingLevel || 3);
+        return {
+          ...block,
+          blockKind: "title",
+          headingLevel: outlineLevel,
+          headingStrength: outlineLevel === 1 ? "strong" : block.headingStrength,
+          pageBreakPolicy: outlineLevel === 1 ? "hard" : block.pageBreakPolicy,
+          sectionBoundary: outlineLevel === 1 ? true : block.sectionBoundary,
+          semanticRole: isStage ? "stageTitle" : block.semanticRole,
+          topicStart: outlineLevel <= 2 ? true : block.topicStart,
+          taskLevel: isStage ? 1 : Math.max(block.taskLevel ?? 0, outlineLevel),
+          titleKind: block.titleKind ?? (outlineLevel >= 3 ? "cue" : "structural")
+        } satisfies SourceBlock;
       }
 
       if (item.isHeading) {

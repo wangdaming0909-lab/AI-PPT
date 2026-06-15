@@ -1,11 +1,11 @@
-import { access, readFile, writeFile } from "node:fs/promises";
+﻿import { access, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import PptxGenJS from "pptxgenjs";
 import sharp from "sharp";
 import JSZip from "jszip";
 import { AppError, errorCodes } from "../errors";
-import { DocumentAsset, DocumentParseResult, Frame, LayoutPlan } from "../types";
+import { DocumentAsset, DocumentParseResult, Frame, LayoutPlan, Placement } from "../types";
 import { bufferToDataUri } from "../utils";
 
 const SLIDE_WIDTH = 13.333;
@@ -90,6 +90,19 @@ const CHEMISTRY_THEME = {
   mutedLine: "E2EFEA"
 };
 
+const BLUE_SUBJECT_THEME = {
+  labelFill: "EEF2FF",
+  labelLine: "C7D2FE",
+  labelText: "3346A3",
+  navFill: "F4F7FF",
+  navLine: "CBD7FF",
+  navActiveFill: "3346A3",
+  navActiveText: "FFFFFF",
+  navInactiveText: "253B78",
+  pageText: "253B78",
+  divider: "D9E0EA"
+} as const;
+
 type RenderFrame = {
   x: number;
   y: number;
@@ -106,7 +119,7 @@ type InlineFormula = {
 };
 
 type InlineSegment =
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; underline?: boolean; blankLine?: boolean }
   | {
       kind: "formula";
       text: string;
@@ -168,6 +181,46 @@ function scaleFrame(frame: Frame): RenderFrame {
     w: frame.w * SLIDE_WIDTH,
     h: frame.h * SLIDE_HEIGHT
   };
+}
+
+
+function applyChemistryExportContentSafeArea(frame: RenderFrame, params: { chemistryMode: boolean; templateId: string; isTitle: boolean }) {
+  if (!params.chemistryMode || params.templateId === "sectionCover") {
+    return frame;
+  }
+  const minY = params.isTitle ? 0.98 : 1.08;
+  if (frame.y >= minY) {
+    return frame;
+  }
+  const availableShift = Math.max(0, SLIDE_HEIGHT - 0.42 - (frame.y + frame.h));
+  const shift = Math.min(minY - frame.y, availableShift);
+  if (shift <= 0) {
+    return frame;
+  }
+  return {
+    ...frame,
+    y: frame.y + shift
+  };
+}
+
+function computeChemistryExportVerticalShift(
+  placements: Placement[],
+  blocksById: Map<string, { blockKind: string }>,
+  params: { chemistryMode: boolean; templateId: string }
+) {
+  if (!params.chemistryMode || params.templateId === "sectionCover") {
+    return 0;
+  }
+
+  const titlePlacements = placements.filter((placement) => blocksById.get(placement.blockId)?.blockKind === "title");
+  const anchorPlacements = titlePlacements.length > 0 ? titlePlacements : placements;
+  if (anchorPlacements.length === 0) {
+    return 0;
+  }
+
+  const minY = Math.min(...anchorPlacements.map((placement) => scaleFrame(placement.frame).y));
+  const targetMinY = titlePlacements.length > 0 ? 0.98 : 1.08;
+  return Math.max(0, targetMinY - minY);
 }
 
 function buildFormulaObjectName(slideOrder: number, blockId: string) {
@@ -238,7 +291,7 @@ async function containImageFrame(frame: RenderFrame, asset: DocumentAsset) {
   };
 }
 
-function addSlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: string) {
+function addSlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: string, subjectLabel = "课堂学习") {
   slide.background = { color: THEME.bg };
   slide.addShape("rect", {
     x: 0,
@@ -257,7 +310,7 @@ function addSlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: st
     line: { color: THEME.accentSoft, width: 0 },
     fill: { color: THEME.accentSoft }
   });
-  slide.addText("课堂学习", {
+  slide.addText(subjectLabel, {
     x: 0.72,
     y: 0.36,
     w: 1.2,
@@ -289,117 +342,260 @@ function addSlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: st
   });
 }
 
-function addChemistrySlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: string) {
-  slide.background = { color: "FFFFFF" };
+function mathSlideKindFromWarnings(warnings: string[]) {
+  const marker = warnings.find((warning) => warning.startsWith("Math slide kind: "));
+  if (!marker) {
+    return undefined;
+  }
+  const kind = marker.slice("Math slide kind: ".length).trim();
+  return kind === "cover" || kind === "front_matter" || kind === "content" ? kind : undefined;
+}
+
+function mathTeachingStageFromWarnings(warnings: string[]) {
+  const marker = warnings.find((warning) => warning.startsWith("Math teaching stage: "));
+  if (!marker) {
+    return undefined;
+  }
+  const stage = marker.slice("Math teaching stage: ".length).trim();
+  return ["导", "思", "议", "展", "评", "检", "用"].includes(stage) ? (stage as TeachingStageBadge) : undefined;
+}
+
+const MATH_DIVIDER_Y = 0.78;
+const MATH_TITLE_SAFE_TOP = MATH_DIVIDER_Y + 0.18;
+const MATH_BODY_SAFE_TOP = MATH_DIVIDER_Y + 0.12;
+const MATH_STAGE_BADGE_TITLE_SAFE_TOP = MATH_DIVIDER_Y + 0.12;
+const MATH_STAGE_BADGE_BODY_SAFE_TOP = MATH_DIVIDER_Y + 0.1;
+
+function addMathSlideChrome(
+  slide: PptxGenJS.Slide,
+  order: number,
+  titleFontFace: string,
+  kind: "cover" | "front_matter" | "content" | undefined
+) {
+  slide.background = { color: THEME.bg };
   slide.addShape("rect", {
     x: 0,
     y: 0,
     w: SLIDE_WIDTH,
     h: SLIDE_HEIGHT,
-    line: { color: "FFFFFF", width: 0 },
-    fill: { color: "FFFFFF" }
-  });
-  slide.addShape("rect", {
-    x: 0,
-    y: 0,
-    w: SLIDE_WIDTH,
-    h: 0.74,
-    line: { color: CHEMISTRY_THEME.bgWash, width: 0 },
-    fill: { color: CHEMISTRY_THEME.bgWash }
-  });
-  slide.addShape("rect", {
-    x: 0,
-    y: 7.18,
-    w: SLIDE_WIDTH,
-    h: 0.32,
-    line: { color: CHEMISTRY_THEME.bgWash, width: 0 },
-    fill: { color: CHEMISTRY_THEME.bgWash }
+    line: { color: THEME.bg, width: 0 },
+    fill: { color: THEME.bg }
   });
   slide.addShape("roundRect", {
-    x: 0.58,
-    y: 0.24,
-    w: 1.42,
-    h: 0.34,
-    rectRadius: 0.06,
-    line: { color: CHEMISTRY_THEME.mintLine, width: 0.7 },
-    fill: { color: CHEMISTRY_THEME.mint }
+    x: 0.55,
+    y: 0.28,
+    w: 2.1,
+    h: 0.38,
+    rectRadius: 0.08,
+    line: { color: BLUE_SUBJECT_THEME.labelLine, width: 0.8 },
+    fill: { color: BLUE_SUBJECT_THEME.labelFill }
   });
-  slide.addText("Chemistry", {
-    x: 0.74,
-    y: 0.33,
-    w: 1.05,
-    h: 0.16,
+  slide.addText("Math", {
+    x: 0.72,
+    y: 0.36,
+    w: 1.2,
+    h: 0.2,
     fontFace: titleFontFace,
-    fontSize: 9,
-    color: CHEMISTRY_THEME.teal,
+    fontSize: 10,
+    color: BLUE_SUBJECT_THEME.labelText,
     bold: true,
-    margin: 0,
-    breakLine: false
+    margin: 0
   });
   slide.addText(String(order).padStart(2, "0"), {
-    x: 12.05,
-    y: 0.3,
-    w: 0.7,
-    h: 0.22,
+    x: 12.15,
+    y: 0.32,
+    w: 0.6,
+    h: 0.24,
     fontFace: titleFontFace,
     fontSize: 12,
-    color: CHEMISTRY_THEME.blue,
+    color: BLUE_SUBJECT_THEME.pageText,
     bold: true,
     align: "right",
     margin: 0
   });
+  if (kind !== "cover") {
+    slide.addShape("line", {
+      x: 0.72,
+      y: MATH_DIVIDER_Y,
+      w: 11.5,
+      h: 0,
+      line: { color: BLUE_SUBJECT_THEME.divider, width: 1 }
+    });
+  }
+}
+
+function addEnglishSlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: string) {
+  slide.background = { color: THEME.bg };
   slide.addShape("rect", {
-    x: 0.72,
-    y: 0.78,
-    w: 10.85,
-    h: 0.018,
-    line: { color: CHEMISTRY_THEME.mutedLine, width: 0 },
-    fill: { color: CHEMISTRY_THEME.mutedLine }
+    x: 0,
+    y: 0,
+    w: SLIDE_WIDTH,
+    h: SLIDE_HEIGHT,
+    line: { color: THEME.bg, width: 0 },
+    fill: { color: THEME.bg }
   });
-  slide.addShape("rect", {
+  slide.addShape("roundRect", {
+    x: 0.55,
+    y: 0.28,
+    w: 2.1,
+    h: 0.38,
+    rectRadius: 0.08,
+    line: { color: BLUE_SUBJECT_THEME.labelLine, width: 0.8 },
+    fill: { color: BLUE_SUBJECT_THEME.labelFill }
+  });
+  slide.addText("English", {
+    x: 0.72,
+    y: 0.36,
+    w: 1.2,
+    h: 0.2,
+    fontFace: titleFontFace,
+    fontSize: 10,
+    color: BLUE_SUBJECT_THEME.labelText,
+    bold: true,
+    margin: 0
+  });
+  slide.addText(String(order).padStart(2, "0"), {
+    x: 12.15,
+    y: 0.32,
+    w: 0.6,
+    h: 0.24,
+    fontFace: titleFontFace,
+    fontSize: 12,
+    color: BLUE_SUBJECT_THEME.pageText,
+    bold: true,
+    align: "right",
+    margin: 0
+  });
+  slide.addShape("line", {
     x: 0.72,
     y: 0.78,
-    w: 1.35,
-    h: 0.026,
-    line: { color: CHEMISTRY_THEME.teal, width: 0 },
-    fill: { color: CHEMISTRY_THEME.teal }
+    w: 11.5,
+    h: 0,
+    line: { color: BLUE_SUBJECT_THEME.divider, width: 1 }
   });
 }
 
-function addTeachingStageBadge(slide: PptxGenJS.Slide, stage: TeachingStageBadge, titleFontFace: string, chemistryMode: boolean) {
-  const fill = chemistryMode ? "FFFFFF" : "FFF7EF";
-  const line = chemistryMode ? CHEMISTRY_THEME.teal : THEME.accent;
-  const text = chemistryMode ? CHEMISTRY_THEME.teal : THEME.accent;
-  slide.addShape("roundRect", {
-    x: 0.34,
-    y: 1.42,
-    w: 0.5,
-    h: 0.72,
-    rectRadius: 0.06,
-    line: { color: line, width: 1.15 },
-    fill: { color: fill }
-  });
+function isMathFrontMatterTitleText(text: string) {
+  return /^(?:【)?(?:课程标准|学习目标|重点难点|教学目标|核心素养)(?:】)?$/.test(String(text ?? "").replace(/\s+/g, ""));
+}
+
+function addChemistrySlideChrome(slide: PptxGenJS.Slide, order: number, titleFontFace: string) {
+  slide.background = { color: THEME.bg };
   slide.addShape("rect", {
-    x: 0.34,
-    y: 1.42,
-    w: 0.055,
-    h: 0.72,
-    line: { color: line, width: 0 },
-    fill: { color: line }
+    x: 0,
+    y: 0,
+    w: SLIDE_WIDTH,
+    h: SLIDE_HEIGHT,
+    line: { color: THEME.bg, width: 0 },
+    fill: { color: THEME.bg }
   });
-  slide.addText(stage, {
-    x: 0.395,
-    y: 1.57,
-    w: 0.44,
-    h: 0.34,
+  slide.addShape("roundRect", {
+    x: 0.55,
+    y: 0.28,
+    w: 2.1,
+    h: 0.38,
+    rectRadius: 0.08,
+    line: { color: BLUE_SUBJECT_THEME.labelLine, width: 0.8 },
+    fill: { color: BLUE_SUBJECT_THEME.labelFill }
+  });
+  slide.addText("Chemistry", {
+    x: 0.72,
+    y: 0.36,
+    w: 1.45,
+    h: 0.2,
     fontFace: titleFontFace,
-    fontSize: 30,
+    fontSize: 10,
+    color: BLUE_SUBJECT_THEME.labelText,
     bold: true,
-    align: "center",
-    color: text,
-    margin: 0,
-    breakLine: false,
-    fit: "shrink"
+    margin: 0
+  });
+  slide.addText(String(order).padStart(2, "0"), {
+    x: 12.15,
+    y: 0.32,
+    w: 0.6,
+    h: 0.24,
+    fontFace: titleFontFace,
+    fontSize: 12,
+    color: BLUE_SUBJECT_THEME.pageText,
+    bold: true,
+    align: "right",
+    margin: 0
+  });
+  slide.addShape("line", {
+    x: 0.72,
+    y: MATH_DIVIDER_Y,
+    w: 11.5,
+    h: 0,
+    line: { color: BLUE_SUBJECT_THEME.divider, width: 1 }
+  });
+}
+
+function addTeachingStageBadge(
+  slide: PptxGenJS.Slide,
+  stage: TeachingStageBadge,
+  titleFontFace: string,
+  theme: "default" | "chemistry" | "blue"
+) {
+  const stages: TeachingStageBadge[] = ["导", "思", "议", "展", "评", "检", "用"];
+  const isChemistry = theme === "chemistry";
+  const isBlue = theme === "blue" || isChemistry;
+  const navX = 2.58;
+  const navY = 0.28;
+  const itemW = isBlue ? 0.7 : 0.7;
+  const itemH = 0.38;
+  const totalW = itemW * stages.length;
+  const activeFill = isBlue ? BLUE_SUBJECT_THEME.navActiveFill : THEME.accent;
+  const activeText = "FFFFFF";
+  const inactiveFill = isBlue ? BLUE_SUBJECT_THEME.navFill : THEME.accentSoft;
+  const inactiveLine = isBlue ? BLUE_SUBJECT_THEME.navLine : "F1D8C7";
+  const inactiveText = isBlue ? BLUE_SUBJECT_THEME.navInactiveText : THEME.accent;
+  const activeIndex = Math.max(0, stages.indexOf(stage));
+
+  slide.addShape("roundRect", {
+    x: navX,
+    y: navY,
+    w: totalW,
+    h: itemH,
+    rectRadius: 0.06,
+    line: { color: inactiveLine, width: 0.8 },
+    fill: { color: inactiveFill }
+  });
+
+  slide.addShape("rect", {
+    x: navX + activeIndex * itemW,
+    y: navY,
+    w: itemW,
+    h: itemH,
+    line: { color: activeFill, width: 0 },
+    fill: { color: activeFill }
+  });
+
+  stages.forEach((item, index) => {
+    const active = item === stage;
+    const x = navX + index * itemW;
+    if (index > 0) {
+      slide.addShape("line", {
+        x,
+        y: navY + 0.02,
+        w: 0,
+        h: itemH - 0.04,
+        line: { color: inactiveLine, width: 0.8 }
+      });
+    }
+    slide.addText(item, {
+      x,
+      y: navY + 0.085,
+      w: itemW,
+      h: 0.16,
+      fontFace: titleFontFace,
+      fontSize: 12,
+      bold: active,
+      align: "center",
+      color: active ? activeText : inactiveText,
+      margin: 0,
+      breakLine: false,
+      fit: "shrink"
+    });
   });
 }
 
@@ -687,8 +883,15 @@ function drawTitleDecoration(params: {
   templateId: LayoutPlan["slides"][number]["templateId"];
   isSubTitle: boolean;
   chemistryMode?: boolean;
+  mathMode?: boolean;
 }) {
-  const accentColor = params.chemistryMode ? (params.isSubTitle ? CHEMISTRY_THEME.blue : CHEMISTRY_THEME.teal) : params.isSubTitle ? THEME.deep : THEME.accent;
+  const accentColor = params.chemistryMode
+    ? (params.isSubTitle ? CHEMISTRY_THEME.blue : CHEMISTRY_THEME.teal)
+    : params.mathMode
+      ? THEME.deep
+      : params.isSubTitle
+        ? THEME.deep
+        : THEME.accent;
   const barHeight = Math.min(Math.max(params.frame.h - 0.1, 0.2), params.isSubTitle ? 0.26 : 0.38);
   const barY = params.frame.y + Math.max(0.03, (params.frame.h - barHeight) / 2);
   const barX = Math.max(0.62, params.frame.x - 0.1);
@@ -829,6 +1032,41 @@ function isChemistrySubject(layoutPlan: LayoutPlan) {
   return (layoutPlan as LayoutPlan & { subject?: string }).subject === "chemistry";
 }
 
+function isBiologySubject(layoutPlan: LayoutPlan) {
+  return (layoutPlan as LayoutPlan & { subject?: string }).subject === "biology";
+}
+
+function resolveStageBadgeTheme(layoutPlan: LayoutPlan): "default" | "chemistry" | "blue" {
+  const subject = (layoutPlan as LayoutPlan & { subject?: string }).subject;
+  if (subject === "chemistry") return "chemistry";
+  if (subject === "math" || subject === "english") return "blue";
+  return "default";
+}
+
+function resolveSubjectLabel(layoutPlan: LayoutPlan) {
+  const subject = (layoutPlan as LayoutPlan & { subject?: string }).subject;
+  switch (subject) {
+    case "math":
+      return "Math";
+    case "english":
+      return "English";
+    case "chemistry":
+      return "化学";
+    case "physics":
+      return "物理";
+    case "biology":
+      return "生物";
+    case "history":
+      return "历史";
+    case "geography":
+      return "地理";
+    case "politics":
+      return "政治";
+    default:
+      return "课堂学习";
+  }
+}
+
 function normalizeStageDetectionText(text: string) {
   return String(text ?? "")
     .replace(/\s+/g, "")
@@ -864,6 +1102,36 @@ function detectTeachingStageFromText(text: string): TeachingStageBadge | undefin
   return undefined;
 }
 
+function detectTeachingStageFromBlock(block?: DocumentParseResult["blocks"][number]): TeachingStageBadge | undefined {
+  if (!block || block.visibility !== "student") {
+    return undefined;
+  }
+
+  const fromText = detectTeachingStageFromText(block.rawText);
+  if (fromText) {
+    return fromText;
+  }
+
+  switch (block.groupHint) {
+    case "guide":
+      return "导";
+    case "think":
+      return "思";
+    case "discuss":
+      return "议";
+    case "present":
+      return "展";
+    case "evaluate":
+      return "评";
+    case "check":
+      return "检";
+    case "assessment":
+      return "用";
+    default:
+      return undefined;
+  }
+}
+
 function slideStageCandidateText(slidePlan: LayoutPlan["slides"][number], parseResult: DocumentParseResult) {
   const blockText = slidePlan.placements
     .map((placement) => parseResult.blocks.find((block) => block.id === placement.blockId)?.rawText ?? "")
@@ -874,10 +1142,18 @@ function slideStageCandidateText(slidePlan: LayoutPlan["slides"][number], parseR
 
 function resolveTeachingStageBadges(layoutPlan: LayoutPlan, parseResult: DocumentParseResult) {
   const badges = new Map<string, TeachingStageBadge>();
-  let currentStage: TeachingStageBadge | undefined;
+  const subject = (layoutPlan as LayoutPlan & { subject?: string }).subject;
+  let currentStage: TeachingStageBadge | undefined = subject === "math" ? "导" : undefined;
   const orderedSlides = [...layoutPlan.slides].sort((left, right) => left.order - right.order);
   for (const slide of orderedSlides) {
-    const detectedStage = detectTeachingStageFromText(slideStageCandidateText(slide, parseResult));
+    const mathWarningStage = subject === "math" ? mathTeachingStageFromWarnings(slide.warnings ?? []) : undefined;
+    const slideBlocks = slide.placements
+      .map((placement) => parseResult.blocks.find((block) => block.id === placement.blockId))
+      .filter((block): block is NonNullable<typeof block> => Boolean(block));
+    const detectedStage =
+      mathWarningStage ??
+      slideBlocks.map((block) => detectTeachingStageFromBlock(block)).find((stage): stage is TeachingStageBadge => Boolean(stage)) ??
+      detectTeachingStageFromText(slideStageCandidateText(slide, parseResult));
     if (detectedStage) {
       currentStage = detectedStage;
     }
@@ -1119,8 +1395,19 @@ export function buildChemistryTextRuns(text: string) {
   return runs;
 }
 
+function estimateDisplayWidthUnits(text: string) {
+  return Array.from(String(text ?? "")).reduce((sum, char) => {
+    if (/[\u4e00-\u9fff]/.test(char)) return sum + 1;
+    if (/[A-Z]/.test(char)) return sum + 0.72;
+    if (/[a-z]/.test(char)) return sum + 0.58;
+    if (/[0-9]/.test(char)) return sum + 0.56;
+    if (/\s/.test(char)) return sum + 0.28;
+    return sum + 0.5;
+  }, 0);
+}
+
 function computeCharsPerLine(text: string, width: number, fontSize: number, isTitle: boolean) {
-  const base = isTitle ? 22 : 28;
+  const base = isTitle ? 20 : 26;
   const widthFactor = Math.max(0.5, width / (SLIDE_WIDTH * 0.86));
   const fontFactor = Math.max(0.8, fontSize / 12);
   return Math.max(isTitle ? 6 : 8, Math.floor((base * widthFactor) / fontFactor));
@@ -1131,9 +1418,12 @@ function estimateRenderedLineCount(text: string, width: number, fontSize: number
   if (!normalized) {
     return 1;
   }
-  const charsPerLine = computeCharsPerLine(normalized, width, fontSize, isTitle);
+  const unitsPerLine = computeCharsPerLine(normalized, width, fontSize, isTitle);
   const explicitLines = normalized.split(/\n+/).filter(Boolean);
-  const estimated = explicitLines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+  const estimated = explicitLines.reduce(
+    (sum, line) => sum + Math.max(1, Math.ceil(estimateDisplayWidthUnits(line) / unitsPerLine)),
+    0
+  );
   return isTitle ? Math.min(2, estimated) : estimated;
 }
 
@@ -1347,8 +1637,9 @@ function computeTextContentFrame(text: string, frame: RenderFrame, options: Cont
     options.regionId.includes("prompt") ||
     options.regionId.includes("answer") ||
     isObjectiveRow;
+  const isPlainBodyRegion = !options.isTitle && !options.chemistryMode && !isCardLikeRegion;
   const insetX = options.chemistryMode ? 0.025 : isCardLikeRegion ? 0.08 : 0.055;
-  const insetTop = options.chemistryMode ? 0.018 : isCardLikeRegion ? 0.04 : 0.03;
+  const insetTop = options.chemistryMode ? 0.018 : isCardLikeRegion ? 0.04 : isPlainBodyRegion ? 0.05 : 0.03;
   const insetBottom = options.chemistryMode ? 0.015 : isCardLikeRegion ? 0.035 : 0.025;
   const contentWidth = Math.max(0.8, baseFrame.w - insetX * 2);
   const maxHeight = Math.max(0.22, baseFrame.h - insetTop - insetBottom);
@@ -1357,7 +1648,13 @@ function computeTextContentFrame(text: string, frame: RenderFrame, options: Cont
     ? estimateChemistryReactionTextHeight(text, contentWidth, options.fontSize)
     : estimateRenderedTextHeight(text, contentWidth, options.fontSize, options);
   const fittedHeight = clamp(estimatedHeight, options.isTitle ? 0.28 : options.chemistryMode ? 0.15 : 0.2, maxHeight);
-  const y = options.isTitle ? baseFrame.y + Math.max(insetTop, (baseFrame.h - fittedHeight) / 2) : baseFrame.y + insetTop;
+  const topAlignedY = baseFrame.y + insetTop;
+  const plainBodySafeTop = 1.16;
+  const y = options.isTitle
+    ? baseFrame.y + Math.max(insetTop, (baseFrame.h - fittedHeight) / 2)
+    : isPlainBodyRegion
+      ? Math.max(topAlignedY, plainBodySafeTop)
+      : topAlignedY;
 
   return {
     x: baseFrame.x + insetX,
@@ -1844,6 +2141,41 @@ function buildTextRunXml(text: string, fontSize: number, color: string) {
   ].join("");
 }
 
+function buildStyledFormulaTextRuns(
+  segments: Array<Extract<InlineSegment, { kind: "text" }>>,
+  options: { chemistryFormulaMode: boolean }
+) {
+  const runs: PptxGenJS.TextProps[] = [];
+
+  for (const segment of segments) {
+    if (!segment.text) {
+      continue;
+    }
+
+    if (options.chemistryFormulaMode) {
+      const chemistryRuns = buildChemistryTextRuns(segment.text);
+      chemistryRuns.forEach((run) => {
+        const hasFormulaDecoration = Boolean(run.options?.subscript || run.options?.superscript);
+        runs.push({
+          text: run.text,
+          options: {
+            ...(run.options ?? {}),
+            ...(segment.underline && !segment.blankLine && !hasFormulaDecoration ? { underline: { style: "sng" as const } } : {})
+          }
+        });
+      });
+      continue;
+    }
+
+    runs.push({
+      text: segment.text,
+      options: segment.underline && !segment.blankLine ? { underline: { style: "sng" as const } } : undefined
+    });
+  }
+
+  return runs;
+}
+
 function buildFormulaParagraphXml(ommlXml: string, fontSize: number) {
   const innerMath = normalizeOmmlFontSize(buildStandaloneFormulaMathXml(ommlXml), fontSize);
   const size = formulaDrawingFontSize(fontSize);
@@ -1944,15 +2276,24 @@ export async function exportLayoutPlanToPptx(params: {
     for (const slidePlan of params.layoutPlan.slides) {
       const slide = pptx.addSlide();
       const chemistryMode = isChemistrySubject(params.layoutPlan);
+      const mathMode = params.layoutPlan.subject === "math";
+      const englishMode = params.layoutPlan.subject === "english";
+      const subjectLabel = resolveSubjectLabel(params.layoutPlan);
+      const mathSlideKind = mathMode ? mathSlideKindFromWarnings(slidePlan.warnings) : undefined;
       if (chemistryMode) {
         addChemistrySlideChrome(slide, slidePlan.order, titleFontFace);
+      } else if (mathMode) {
+        addMathSlideChrome(slide, slidePlan.order, titleFontFace, mathSlideKind);
+      } else if (englishMode) {
+        addEnglishSlideChrome(slide, slidePlan.order, titleFontFace);
       } else {
-        addSlideChrome(slide, slidePlan.order, titleFontFace);
+        addSlideChrome(slide, slidePlan.order, titleFontFace, subjectLabel);
       }
       addTemplateBackdrop(slide, slidePlan.templateId, chemistryMode);
       const stageBadge = teachingStageBadges.get(slidePlan.slideId);
+      const hasStageBadge = Boolean(stageBadge);
       if (stageBadge) {
-        addTeachingStageBadge(slide, stageBadge, titleFontFace, chemistryMode);
+        addTeachingStageBadge(slide, stageBadge, titleFontFace, resolveStageBadgeTheme(params.layoutPlan));
       }
       const teacherNotes = slidePlan.teacherNoteIds
         .map((id) => params.parseResult.blocks.find((item) => item.id === id))
@@ -1963,22 +2304,49 @@ export async function exportLayoutPlanToPptx(params: {
         slide.addNotes(teacherNotes.join("\n\n"));
       }
 
+      const slideBlocksById = new Map(
+        slidePlan.placements
+          .map((placement) => params.parseResult.blocks.find((item) => item.id === placement.blockId))
+          .filter((item): item is NonNullable<typeof item> => Boolean(item))
+          .map((block) => [block.id, block] as const)
+      );
+      const chemistryVerticalShift = computeChemistryExportVerticalShift(slidePlan.placements, slideBlocksById, {
+        chemistryMode,
+        templateId: slidePlan.templateId
+      });
+
       for (const placement of slidePlan.placements) {
         const block = params.parseResult.blocks.find((item) => item.id === placement.blockId);
         if (!block) {
           continue;
         }
-        const frame = scaleFrame(placement.frame);
+        const baseFrame = scaleFrame(placement.frame);
+        const frame =
+          chemistryMode && chemistryVerticalShift > 0
+            ? { ...baseFrame, y: Math.min(baseFrame.y + chemistryVerticalShift, SLIDE_HEIGHT - baseFrame.h - 0.2) }
+            : applyChemistryExportContentSafeArea(baseFrame, {
+                chemistryMode,
+                templateId: slidePlan.templateId,
+                isTitle: block.blockKind === "title"
+              });
         if (block.editableLevel === "text") {
           const isTitle = block.blockKind === "title";
           const isSubTitle = isTitle && block.headingLevel >= 2;
+          const isMathCoverTitle = mathMode && mathSlideKind === "cover" && slidePlan.order === 1;
+          const isMathFrontMatterTitle = mathMode && isMathFrontMatterTitleText(block.rawText);
           const hasNativeFormula = block.formula?.sourceFormat === "omml" && block.formula.displayMode === "block";
           const hasInlineRichSegments = block.inlineSegments?.some((segment) => segment.kind !== "text") ?? false;
+          const hasStyledInlineTextSegments =
+            block.inlineSegments?.some(
+              (segment) => segment.kind === "text" && (Boolean(segment.underline) || Boolean(segment.blankLine))
+            ) ?? false;
           const fontSize = isTitle
             ? slidePlan.designProfile === "classroom"
               ? isSubTitle
                 ? enforceTitleFontSizeFloor(Math.max(safeBodyFontPt + 2, 26), safeBodyFontPt)
-                : safeTitleFontPt
+                : isMathCoverTitle
+                  ? 36
+                  : safeTitleFontPt
               : isSubTitle
                 ? enforceTitleFontSizeFloor(Math.max(safeBodyFontPt + 4, 24), safeBodyFontPt)
                 : safeTitleFontPt
@@ -2012,24 +2380,61 @@ export async function exportLayoutPlanToPptx(params: {
             isTitle,
             inlineSegments: block.inlineSegments as InlineSegment[] | undefined
           });
+          const shouldUseFormulaRuns = shouldUseChemistryRuns;
 
-          const contentFrame = computeTextContentFrame(block.rawText, frame, {
+          const baseContentFrame = computeTextContentFrame(block.rawText, frame, {
             isTitle,
             isSubTitle,
             designProfile: slidePlan.designProfile,
             fontSize,
             margin: textOptions.margin as number,
-            chemistryMode: shouldUseChemistryRuns,
+            chemistryMode: chemistryMode && shouldUseChemistryRuns,
             regionId: placement.regionId
           });
+          const contentFrame =
+            isMathCoverTitle
+              ? {
+                  x: 3.7,
+                  y: 2.55,
+                  w: 5.9,
+                  h: 1
+                }
+              : isMathFrontMatterTitle
+                ? {
+                    ...baseContentFrame,
+                    x: 1.02,
+                    y: Math.max(baseContentFrame.y, MATH_TITLE_SAFE_TOP + 0.04),
+                    w: 6.2,
+                    h: 0.42
+                  }
+                : mathMode && mathSlideKind === "front_matter" && !isTitle
+                  ? {
+                      ...baseContentFrame,
+                      x: 0.95,
+                      y: Math.max(baseContentFrame.y, Math.max(1.45, MATH_BODY_SAFE_TOP + 0.12)),
+                      w: 11.3,
+                      h: baseContentFrame.h
+                    }
+                  : mathMode && isTitle
+                    ? {
+                        ...baseContentFrame,
+                        y: Math.max(baseContentFrame.y, hasStageBadge ? MATH_STAGE_BADGE_TITLE_SAFE_TOP : MATH_TITLE_SAFE_TOP)
+                      }
+                    : mathMode
+                      ? {
+                          ...baseContentFrame,
+                          y: Math.max(baseContentFrame.y, hasStageBadge ? MATH_STAGE_BADGE_BODY_SAFE_TOP : MATH_BODY_SAFE_TOP)
+                        }
+                  : baseContentFrame;
 
-          if (isTitle) {
+          if (isTitle && !isMathCoverTitle) {
             drawTitleDecoration({
               slide,
               frame: contentFrame,
               templateId: slidePlan.templateId,
               isSubTitle,
-              chemistryMode
+              chemistryMode,
+              mathMode
             });
           }
 
@@ -2069,7 +2474,7 @@ export async function exportLayoutPlanToPptx(params: {
             continue;
           }
 
-          if (shouldUseChemistryRuns && canUseReactionLayout(block.rawText)) {
+          if (chemistryMode && shouldUseChemistryRuns && canUseReactionLayout(block.rawText)) {
             const rendered = addChemistryReactionTextBlock({
               slide,
               text: block.rawText,
@@ -2083,7 +2488,7 @@ export async function exportLayoutPlanToPptx(params: {
             }
           }
 
-          if (shouldUseChemistryRuns) {
+          if (shouldUseFormulaRuns) {
             slide.addText(buildChemistryTextRuns(block.rawText), textOptions);
           } else {
             slide.addText(block.rawText, textOptions);
@@ -2205,6 +2610,8 @@ export const __testUtils = {
   estimateChemistryReactionTextHeight,
   computeTextContentFrame,
   computeCardFrame,
+  applyChemistryExportContentSafeArea,
+  computeChemistryExportVerticalShift,
   scaleFrame,
   lineWrapInlineSegments,
   computeInlineFormulaContentFrame,
@@ -2212,3 +2619,4 @@ export const __testUtils = {
   estimateInlineLineHeight,
   resolveUnifiedFontFace
 };
+

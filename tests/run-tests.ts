@@ -4,8 +4,11 @@ import path from "node:path";
 import JSZip from "jszip";
 import sharp from "sharp";
 import { collectPagePlannerPayload } from "../lib/ai/client";
+import { buildDocumentOutlineProfile } from "../lib/document/outline";
 import { parseDocument } from "../lib/document/parse";
 import { __planTestUtils, buildLayoutPlan } from "../lib/layout/plan";
+import { isMathTeachingStageTitle } from "../lib/layout/profiles/math";
+import { resolvePaginationProfile, semanticChunkProfile } from "../lib/layout/profiles";
 import { TaskLogger } from "../lib/logger";
 import { __pipelineTestUtils } from "../lib/pipeline/generate";
 import { saveUploadedFile } from "../lib/storage";
@@ -39,6 +42,316 @@ function mockRequest() {
     mergePreference: "balanced_visual_scaling" as const,
     outputEditability: "text_and_simple_table" as const
   };
+}
+
+function testChemistrySubjectUsesChemistryProfiles() {
+  const paginationProfile = resolvePaginationProfile(mockRequest());
+  assert.equal(paginationProfile, "chemistry");
+  assert.equal(semanticChunkProfile(paginationProfile), "chemistry");
+}
+
+function testBiologySubjectUsesBiologyProfiles() {
+  const request = { ...mockRequest(), subject: "biology" as const };
+  const paginationProfile = resolvePaginationProfile(request);
+  assert.equal(paginationProfile, "biology");
+  assert.equal(semanticChunkProfile(paginationProfile), "default");
+}
+
+function humanitiesTextBlock(overrides: Partial<any> & { id: string; order: number; rawText: string }) {
+  const { id, order, rawText, ...rest } = overrides;
+  return {
+    id,
+    sourcePage: 1,
+    order,
+    blockKind: "paragraph" as const,
+    editableLevel: "text" as const,
+    canSplit: true,
+    rawText,
+    visibility: "student" as const,
+    groupHint: "general" as const,
+    headingStrength: "none" as const,
+    headingLevel: 0,
+    pageBreakPolicy: "auto" as const,
+    sectionBoundary: false,
+    semanticRole: "bodyText" as const,
+    topicStart: false,
+    taskLevel: 0,
+    visualWeight: "none" as const,
+    ...rest
+  };
+}
+
+function testHumanitiesNormalizePromotesStageAndTeacherNotes() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "history.html",
+    title: "history",
+    pages: [{ pageNumber: 1, title: "history", blockIds: ["lesson", "stage", "note-title", "note-body", "question"] }],
+    blocks: [
+      humanitiesTextBlock({ id: "lesson", order: 1, rawText: "第1课 文明的产生与早期发展" }),
+      humanitiesTextBlock({ id: "stage", order: 2, rawText: "1.导：" }),
+      humanitiesTextBlock({ id: "note-title", order: 3, rawText: "【精讲精析】" }),
+      humanitiesTextBlock({ id: "note-body", order: 4, rawText: "强调世界古代史、近代史、现代史的时间节点。" }),
+      humanitiesTextBlock({ id: "question", order: 5, rawText: "1.根据材料指出文明起源有什么特点？" })
+    ],
+    assets: [],
+    warnings: []
+  };
+
+  const normalized = __planTestUtils.normalizeHumanitiesPlanningParseResult(parseResult as any);
+  const lesson = normalized.blocks.find((block) => block.id === "lesson");
+  const stage = normalized.blocks.find((block) => block.id === "stage");
+  const noteTitle = normalized.blocks.find((block) => block.id === "note-title");
+  const noteBody = normalized.blocks.find((block) => block.id === "note-body");
+  const question = normalized.blocks.find((block) => block.id === "question");
+
+  assert.equal(lesson?.blockKind, "title");
+  assert.equal(lesson?.semanticRole, "moduleTitle");
+  assert.equal(stage?.blockKind, "title");
+  assert.equal(stage?.semanticRole, "stageTitle");
+  assert.equal(stage?.pageBreakPolicy, "hard");
+  assert.equal(noteTitle?.visibility, "teacherNote");
+  assert.equal(noteBody?.visibility, "teacherNote");
+  assert.equal(question?.visibility, "student");
+  assert.equal(noteTitle?.parentSectionId, "stage");
+  assert.equal(noteBody?.parentSectionId, "stage");
+  assert.equal(question?.parentSectionId, "stage");
+}
+
+async function testHumanitiesBuildLayoutPlanKeepsTeacherNotesOutOfBody() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "history.html",
+    title: "history",
+    pages: [
+      {
+        pageNumber: 1,
+        title: "history",
+        blockIds: ["cover", "module", "goal", "stage", "image", "note-title", "note-body", "prompt"]
+      }
+    ],
+    blocks: [
+      humanitiesTextBlock({ id: "cover", order: 1, rawText: "第一单元 古代文明的产生与发展" }),
+      humanitiesTextBlock({ id: "module", order: 2, rawText: "第1课 文明的产生与早期发展" }),
+      humanitiesTextBlock({ id: "goal", order: 3, rawText: "【学习目标】", blockKind: "title", semanticRole: "promptTitle", headingLevel: 3 }),
+      humanitiesTextBlock({ id: "stage", order: 4, rawText: "2.思" }),
+      {
+        id: "image",
+        sourcePage: 1,
+        order: 5,
+        blockKind: "image" as const,
+        editableLevel: "bitmap" as const,
+        canSplit: false,
+        rawText: "",
+        visibility: "student" as const,
+        groupHint: "visual" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "visual" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "medium" as const,
+        assetId: "asset-1"
+      },
+      humanitiesTextBlock({ id: "note-title", order: 6, rawText: "【精讲精析】" }),
+      humanitiesTextBlock({ id: "note-body", order: 7, rawText: "提问学生回答文明产生的过程，总结文明产生的标志。" }),
+      humanitiesTextBlock({ id: "prompt", order: 8, rawText: "1.根据图片指出文明起源有什么特点？" })
+    ],
+    assets: [
+      {
+        id: "asset-1",
+        kind: "bitmap" as const,
+        sourcePage: 1,
+        dataUri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==",
+        mimeType: "image/png",
+        width: 1,
+        height: 1,
+        title: "img"
+      }
+    ],
+    warnings: []
+  };
+
+  const { fidelityReport } = await buildLayoutPlan({
+    parseResult: parseResult as any,
+    request: { ...mockRequest(), subject: "history" as const },
+    logger: new TaskLogger()
+  });
+
+  assert.ok(fidelityReport.totalTeacherNoteBlocks >= 2);
+  assert.equal(fidelityReport.teacherNoteBlockIds.length, fidelityReport.totalTeacherNoteBlocks);
+  assert.equal(fidelityReport.missingBlockIds.includes("note-title"), false);
+  assert.equal(fidelityReport.missingBlockIds.includes("note-body"), false);
+}
+
+async function testHumanitiesTeacherNotesStayWithinTheirOwnStage() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "history.html",
+    title: "history",
+    pages: [
+      {
+        pageNumber: 1,
+        title: "history",
+        blockIds: ["lesson", "stage-guide", "guide-body", "guide-note-title", "guide-note-body", "stage-think", "think-body", "think-note-title", "think-note-body"]
+      }
+    ],
+    blocks: [
+      humanitiesTextBlock({ id: "lesson", order: 1, rawText: "第1课 文明的产生与早期发展" }),
+      humanitiesTextBlock({ id: "stage-guide", order: 2, rawText: "1.导：" }),
+      humanitiesTextBlock({ id: "guide-body", order: 3, rawText: "观察图片并概括大河流域文明出现的位置特点。" }),
+      humanitiesTextBlock({ id: "guide-note-title", order: 4, rawText: "【精讲精析】" }),
+      humanitiesTextBlock({ id: "guide-note-body", order: 5, rawText: "导入时先让学生从地图定位，再自然过渡到文明起源条件。" }),
+      humanitiesTextBlock({ id: "stage-think", order: 6, rawText: "2.思" }),
+      humanitiesTextBlock({ id: "think-body", order: 7, rawText: "结合材料分析早期文明产生的共同因素。" }),
+      humanitiesTextBlock({ id: "think-note-title", order: 8, rawText: "【精讲精析】" }),
+      humanitiesTextBlock({ id: "think-note-body", order: 9, rawText: "追问地理环境、生产力和社会分工三者之间的关系。" })
+    ],
+    assets: [],
+    warnings: []
+  };
+
+  const { plan } = await buildLayoutPlan({
+    parseResult: parseResult as any,
+    request: { ...mockRequest(), subject: "history" as const },
+    logger: new TaskLogger()
+  });
+
+  const guideSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === "guide-body"));
+  const thinkSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === "think-body"));
+  const lessonSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === "lesson"));
+
+  assert.ok(guideSlide);
+  assert.ok(thinkSlide);
+  assert.ok(lessonSlide);
+  assert.ok(guideSlide.teacherNoteIds.includes("guide-note-title"));
+  assert.ok(guideSlide.teacherNoteIds.includes("guide-note-body"));
+  assert.equal(guideSlide.teacherNoteIds.includes("think-note-title"), false);
+  assert.equal(guideSlide.teacherNoteIds.includes("think-note-body"), false);
+  assert.ok(thinkSlide.teacherNoteIds.includes("think-note-title"));
+  assert.ok(thinkSlide.teacherNoteIds.includes("think-note-body"));
+  assert.equal(thinkSlide.teacherNoteIds.includes("guide-note-title"), false);
+  assert.equal(thinkSlide.teacherNoteIds.includes("guide-note-body"), false);
+  assert.equal(lessonSlide.teacherNoteIds.length, 0);
+}
+
+async function testHumanitiesImageStaysWithPromptWhenSlideCanFit() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "history.html",
+    title: "history",
+    pages: [
+      {
+        pageNumber: 1,
+        title: "history",
+        blockIds: ["lesson", "stage", "image", "prompt"]
+      }
+    ],
+    blocks: [
+      humanitiesTextBlock({ id: "lesson", order: 1, rawText: "第1课 文明的产生与早期发展" }),
+      humanitiesTextBlock({ id: "stage", order: 2, rawText: "2.思" }),
+      {
+        id: "image",
+        sourcePage: 1,
+        order: 3,
+        blockKind: "image" as const,
+        editableLevel: "bitmap" as const,
+        canSplit: false,
+        rawText: "",
+        visibility: "student" as const,
+        groupHint: "visual" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "visual" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "medium" as const,
+        assetId: "asset-1"
+      },
+      humanitiesTextBlock({ id: "prompt", order: 4, rawText: "1.根据图片指出文明起源有什么特点？" })
+    ],
+    assets: [
+      {
+        id: "asset-1",
+        kind: "bitmap" as const,
+        sourcePage: 1,
+        dataUri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==",
+        mimeType: "image/png",
+        width: 1,
+        height: 1,
+        title: "img"
+      }
+    ],
+    warnings: []
+  };
+
+  const { plan } = await buildLayoutPlan({
+    parseResult: parseResult as any,
+    request: { ...mockRequest(), subject: "history" as const },
+    logger: new TaskLogger()
+  });
+
+  const stageSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === "stage"));
+  assert.ok(stageSlide);
+  assert.ok(stageSlide.placements.some((placement) => placement.blockId === "image"));
+  assert.ok(stageSlide.placements.some((placement) => placement.blockId === "prompt"));
+}
+
+function testMathTeachingStageTitleRecognizesFlexibleStageLabels() {
+  const makeBlock = (rawText: string) =>
+    ({
+      id: rawText,
+      sourcePage: 1,
+      order: 1,
+      blockKind: "title" as const,
+      editableLevel: "text" as const,
+      canSplit: false,
+      rawText,
+      visibility: "student" as const,
+      groupHint: "general" as const,
+      headingStrength: "soft" as const,
+      headingLevel: 2,
+      pageBreakPolicy: "soft" as const,
+      sectionBoundary: false,
+      semanticRole: "topicTitle" as const,
+      topicStart: true,
+      taskLevel: 0,
+      visualWeight: "none" as const
+    });
+
+  assert.equal(isMathTeachingStageTitle(makeBlock("二、“思”（12min）")), true);
+  assert.equal(isMathTeachingStageTitle(makeBlock("思环节设计")), true);
+  assert.equal(isMathTeachingStageTitle(makeBlock("展示活动")), true);
+  assert.equal(isMathTeachingStageTitle(makeBlock("思考：用向量解决问题")), false);
+}
+
+function testMathNumberedTaskLineIsNotStageTitle() {
+  const block = {
+    id: "math-task-title",
+    sourcePage: 1,
+    order: 2,
+    blockKind: "title" as const,
+    editableLevel: "text" as const,
+    canSplit: false,
+    rawText: "5.���ɿα�P39��ϰT1",
+    visibility: "student" as const,
+    groupHint: "check" as const,
+    headingStrength: "soft" as const,
+    headingLevel: 3,
+    pageBreakPolicy: "auto" as const,
+    sectionBoundary: false,
+    semanticRole: "topicTitle" as const,
+    topicStart: false,
+    taskLevel: 0,
+    visualWeight: "none" as const,
+    parentHeadingId: "math-stage-heading"
+  };
+
+  assert.equal(isMathTeachingStageTitle(block), false);
 }
 
 async function createMinimalDocx(filePath: string, documentXml: string) {
@@ -827,8 +1140,8 @@ async function testChemistryExportAddsVisualThemeChrome() {
           blockKind: "title" as const,
           editableLevel: "text" as const,
           canSplit: false,
-          rawText: "Sulfuric Acid",
-          rawHtml: "<h1>Sulfuric Acid</h1>",
+          rawText: "（一）“导”环节设计",
+          rawHtml: "<h1>（一）“导”环节设计</h1>",
           headingStrength: "strong" as const,
           headingLevel: 1,
           pageBreakPolicy: "hard" as const,
@@ -877,7 +1190,7 @@ async function testChemistryExportAddsVisualThemeChrome() {
             slideId: "slide-1",
             order: 1,
             sourcePage: 1,
-            title: "Sulfuric Acid",
+            title: "（一）“导”环节设计",
             templateId: "objectiveCards",
             designProfile: "classroom",
             placements: [
@@ -911,9 +1224,11 @@ async function testChemistryExportAddsVisualThemeChrome() {
     const zip = await JSZip.loadAsync(await readFile(outputPath));
     const slideXml = await zip.file("ppt/slides/slide1.xml")?.async("string");
     assert.ok(slideXml);
-    assert.match(slideXml ?? "", /Chemistry/);
-    assert.match(slideXml ?? "", /16896F/);
-    assert.match(slideXml ?? "", /E7F6EF/);
+    assert.match(slideXml ?? "", /F6FBF8/);
+    assert.match(slideXml ?? "", /A8D8C6/);
+    assert.doesNotMatch(slideXml ?? "", /Chemistry/);
+    assert.doesNotMatch(slideXml ?? "", /EAF4FB/);
+    assert.doesNotMatch(slideXml ?? "", /DDECF8/);
   });
 }
 
@@ -1331,6 +1646,155 @@ async function testLongNumberedInstructionLinesParseAsBody() {
   });
 }
 
+async function testMathCircledStepLinesStayBodyInsteadOfTitle() {
+  await withTempDir("math-circled-step-lines", async (dir) => {
+    const filePath = path.join(dir, "math-circled-step-lines.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>①建立_______________的联系，用_______________表示问题中涉及的几何元素，将平面问题转化为_______________；</p>
+        <p>②通过_______________，研究几何元素之间的关系，如距离，夹角问题；</p>
+        <p>③把运算结果_______________成_______________。</p>
+        <p>①建立</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "math-circled-step-lines.html", taskDir: dir });
+    const firstStep = parseResult.blocks.find((block) => block.rawText.startsWith("①建立_______________的联系"));
+    const secondStep = parseResult.blocks.find((block) => block.rawText.startsWith("②通过_______________"));
+    const thirdStep = parseResult.blocks.find((block) => block.rawText.startsWith("③把运算结果"));
+    const shortCue = parseResult.blocks.find((block) => block.rawText === "①建立");
+
+    assert.ok(firstStep);
+    assert.ok(secondStep);
+    assert.ok(thirdStep);
+    assert.ok(shortCue);
+    assert.equal(firstStep.blockKind, "paragraph");
+    assert.equal(firstStep.semanticRole, "bodyText");
+    assert.equal(secondStep.blockKind, "paragraph");
+    assert.equal(secondStep.semanticRole, "bodyText");
+    assert.equal(thirdStep.blockKind, "paragraph");
+    assert.equal(thirdStep.semanticRole, "bodyText");
+    assert.equal(shortCue.blockKind, "title");
+    assert.equal(shortCue.semanticRole, "promptTitle");
+  });
+}
+
+async function testMathCircledInstructionVerbsStayBody() {
+  await withTempDir("math-circled-instruction-verbs", async (dir) => {
+    const filePath = path.join(dir, "math-circled-instruction-verbs.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>①建立________________的联系，用________________表示问题中涉及的几何元素，将平面问题转化为</p>
+        <p>②通过________________，研究几何元素之间的关系，如距离，夹角问题；</p>
+        <p>③把运算结果______________成________________。</p>
+        <p>①基底法（适用于无坐标系的一般图形）</p>
+        <p>②坐标法（适用于有垂直关系的图形，如矩形、直角三角形）。</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "math-circled-instruction-verbs.html", taskDir: dir });
+    const step1 = parseResult.blocks.find((block) => block.rawText.startsWith("①建立________________的联系"));
+    const step2 = parseResult.blocks.find((block) => block.rawText.startsWith("②通过________________"));
+    const step3 = parseResult.blocks.find((block) => block.rawText.startsWith("③把运算结果"));
+    const method1 = parseResult.blocks.find((block) => block.rawText.startsWith("①基底法"));
+    const method2 = parseResult.blocks.find((block) => block.rawText.startsWith("②坐标法"));
+
+    assert.ok(step1);
+    assert.ok(step2);
+    assert.ok(step3);
+    assert.ok(method1);
+    assert.ok(method2);
+    assert.equal(step1.blockKind, "paragraph");
+    assert.equal(step1.semanticRole, "bodyText");
+    assert.equal(step2.blockKind, "paragraph");
+    assert.equal(step2.semanticRole, "bodyText");
+    assert.equal(step3.blockKind, "paragraph");
+    assert.equal(step3.semanticRole, "bodyText");
+    assert.equal(method1.blockKind, "title");
+    assert.equal(method2.blockKind, "title");
+  });
+}
+
+async function testMathStageTitlesArePromotedDuringLayoutPlanning() {
+  await withTempDir("math-stage-title-promotion", async (dir) => {
+    const filePath = path.join(dir, "math-stage-title-promotion.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>二、“思”（12min）</p>
+        <p>【课本导读】（5min）</p>
+        <p>1.阅读P38-39，划出用向量方法解决平面几何问题的步骤。</p>
+        <p>思环节设计</p>
+        <p>2.总结用向量方法解决平面几何问题的关键。</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "math-stage-title-promotion.html", taskDir: dir });
+    const request = { ...mockRequest(), subject: "math" as const };
+    const { plan } = await buildLayoutPlan({ parseResult, request, logger: new TaskLogger() });
+
+    assert.ok(plan.slides.some((slide) => slide.semanticRoles.includes("stageTitle")));
+    assert.ok(plan.slides.some((slide) => /二、“思”/.test(slide.title) || slide.placements.some((placement) => {
+      const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+      return Boolean(block && /二、“思”/.test(block.rawText));
+    })));
+  });
+}
+
+async function testMathNumberedTaskTitleDoesNotPromoteToStageTitle() {
+  await withTempDir("math-numbered-task-not-stage", async (dir) => {
+    const filePath = path.join(dir, "math-numbered-task-not-stage.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>������˼����12min��</p>
+        <p>5.���ɿα�P39��ϰT1</p>
+        <p>˵��������Ľ���˼·��</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "math-numbered-task-not-stage.html", taskDir: dir });
+    const request = { ...mockRequest(), subject: "math" as const };
+    const { plan } = await buildLayoutPlan({ parseResult, request, logger: new TaskLogger() });
+
+    const taskBlock = parseResult.blocks.find((block) => block.rawText.includes("P39"));
+    assert.ok(taskBlock);
+    const taskSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === taskBlock.id));
+    assert.ok(taskSlide);
+    assert.notEqual(taskSlide.templateId, "sectionCover");
+    assert.ok(!taskSlide.semanticRoles.includes("stageTitle"));
+  });
+}
+
+async function testMathStageTitleDoesNotForceCoverFromAiSectionTemplate() {
+  await withTempDir("math-stage-not-cover-from-ai-template", async (dir) => {
+    const filePath = path.join(dir, "math-stage-not-cover-from-ai-template.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>������˼����12min��</p>
+        <p>���α���������5min��</p>
+        <p>�Ķ��α��������ؼ����衣</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "math-stage-not-cover-from-ai-template.html", taskDir: dir });
+    const request = { ...mockRequest(), subject: "math" as const };
+    const { plan } = await buildLayoutPlan({ parseResult, request, logger: new TaskLogger() });
+
+    const stageSlide = plan.slides.find((slide) => /������˼��/.test(slide.title));
+    assert.ok(stageSlide);
+    assert.notEqual(stageSlide.templateId, "sectionCover");
+  });
+}
+
 async function testDocxWordNumberingStageHeadingIsRecovered() {
   await withTempDir("docx-word-numbering-stage", async (dir) => {
     const filePath = path.join(dir, "numbered-stage.docx");
@@ -1532,6 +1996,43 @@ async function testCompactMergePrefersKeepingVisualWithText() {
     assert.ok(plan.slides.some((slide) => slide.mergeSucceeded));
     assert.ok(plan.slides.some((slide) => ["twoColumnVisualFocus", "practiceBoard", "titleThenVisualCompact"].includes(slide.templateId)));
     assert.equal(fidelityReport.fontConsistencyPreserved, true);
+  });
+}
+
+async function testEnglishExerciseLinesStayBodyInsteadOfTitle() {
+  await withTempDir("english-exercise-body-lines", async (dir) => {
+    const filePath = path.join(dir, "english-exercise.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>①The company was ________ in 1998 by a group of young engineers.</p>
+        <p>②【翻译】The founder of the museum is a well-known art collector.</p>
+        <p>organiser (n.组织者，安排者)</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-exercise.html", taskDir: dir });
+    const exerciseLine = parseResult.blocks.find((block) => block.rawText.includes("The company was"));
+    const translationLine = parseResult.blocks.find((block) => block.rawText.includes("The founder of the museum"));
+
+    assert.ok(exerciseLine);
+    assert.ok(translationLine);
+    assert.equal(exerciseLine.blockKind, "paragraph");
+    assert.equal(exerciseLine.semanticRole, "bodyText");
+    assert.equal(translationLine.blockKind, "paragraph");
+    assert.equal(translationLine.semanticRole, "bodyText");
+
+    const outline = buildDocumentOutlineProfile(parseResult);
+    const exerciseOutline = outline.items.find((item) => item.blockId === exerciseLine.id);
+    const translationOutline = outline.items.find((item) => item.blockId === translationLine.id);
+
+    assert.ok(exerciseOutline);
+    assert.ok(translationOutline);
+    assert.equal(exerciseOutline.isHeading, false);
+    assert.equal(exerciseOutline.role, "example");
+    assert.equal(translationOutline.isHeading, false);
+    assert.equal(translationOutline.role, "body");
   });
 }
 
@@ -1786,6 +2287,1278 @@ function testAiAcceptedPlanDoesNotMergeTitleOnlySlideAway() {
   assert.equal(finalized.length, 2);
   assert.deepEqual(finalized[0].blockIds, ["title-1"]);
   assert.deepEqual(finalized[1].blockIds, ["title-2", "text-2"]);
+}
+
+function testMathBracketedFrontMatterTitlesStayInSlides() {
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "",
+        titleBlockId: "lesson-title",
+        blockIds: [
+          "lesson-title",
+          "standard-title",
+          "standard-body",
+          "goal-title",
+          "goal-body",
+          "difficulty-title",
+          "difficulty-body"
+        ],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai kept math cover and front matter together"
+      },
+      {
+        slideId: "",
+        titleBlockId: "guide-stage",
+        blockIds: ["guide-stage", "guide-body"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai kept guide stage together"
+      }
+    ],
+    parseResult: {
+      sourceType: "html",
+      fileName: "math.html",
+      title: "math",
+      pages: [
+        {
+          pageNumber: 1,
+          title: "math",
+          blockIds: [
+            "lesson-title",
+            "standard-title",
+            "standard-body",
+            "goal-title",
+            "goal-body",
+            "difficulty-title",
+            "difficulty-body"
+          ]
+        },
+        {
+          pageNumber: 2,
+          title: "guide",
+          blockIds: ["guide-stage", "guide-body"]
+        }
+      ],
+      blocks: [
+        {
+          id: "lesson-title",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "平面几何中的向量方法",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none"
+        },
+        {
+          id: "standard-title",
+          sourcePage: 1,
+          order: 2,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "【课程标准】",
+          visibility: "student",
+          groupHint: "objective",
+          headingStrength: "soft",
+          headingLevel: 2,
+          pageBreakPolicy: "soft",
+          sectionBoundary: false,
+          semanticRole: "moduleTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "standard-title"
+        },
+        {
+          id: "standard-body",
+          sourcePage: 1,
+          order: 3,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "理解向量方法在平面几何中的应用背景。",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "standard-title",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "standard-title"
+        },
+        {
+          id: "goal-title",
+          sourcePage: 1,
+          order: 4,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "【学习目标】",
+          visibility: "student",
+          groupHint: "objective",
+          headingStrength: "soft",
+          headingLevel: 2,
+          pageBreakPolicy: "soft",
+          sectionBoundary: false,
+          semanticRole: "moduleTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "goal-title"
+        },
+        {
+          id: "goal-body",
+          sourcePage: 1,
+          order: 5,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "掌握向量法证明平行与垂直关系。",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "goal-title",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "goal-title"
+        },
+        {
+          id: "difficulty-title",
+          sourcePage: 1,
+          order: 6,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "【重点难点】",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "soft",
+          headingLevel: 2,
+          pageBreakPolicy: "soft",
+          sectionBoundary: false,
+          semanticRole: "moduleTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "difficulty-title"
+        },
+        {
+          id: "difficulty-body",
+          sourcePage: 1,
+          order: 7,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "能将几何关系转化为向量运算关系。",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "difficulty-title",
+          parentSectionId: "standard-title",
+          sectionTitle: "【课程标准】",
+          clusterId: "difficulty-title"
+        },
+        {
+          id: "guide-stage",
+          sourcePage: 2,
+          order: 8,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "一、“导”（3min）",
+          visibility: "student",
+          groupHint: "guide",
+          headingStrength: "strong",
+          headingLevel: 1,
+          pageBreakPolicy: "hard",
+          sectionBoundary: true,
+          semanticRole: "stageTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none"
+        },
+        {
+          id: "guide-body",
+          sourcePage: 2,
+          order: 9,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "导入平面向量解决几何问题的基本思路。",
+          visibility: "student",
+          groupHint: "general",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "guide-stage",
+          parentSectionId: "guide-stage",
+          sectionTitle: "一、“导”（3min）",
+          clusterId: "guide-stage"
+        }
+      ],
+      assets: [],
+      warnings: []
+    },
+    typography: { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "math"
+  });
+
+  assert.deepEqual(
+    finalized.slice(0, 4).map((slide) => slide.blockIds),
+    [
+      ["lesson-title"],
+      ["standard-title", "standard-body"],
+      ["goal-title", "goal-body"],
+      ["difficulty-title", "difficulty-body"]
+    ]
+  );
+  assert.ok(finalized.some((slide) => slide.blockIds.includes("guide-stage")));
+}
+
+function testChemistryAcceptedTitleShellMergesWithFollowingContent() {
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "",
+        titleBlockId: "knowledge-title",
+        blockIds: ["knowledge-title", "topic-title"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai made a chemistry title-only slide"
+      },
+      {
+        slideId: "",
+        titleBlockId: "formula-title",
+        blockIds: ["formula-title", "formula-1", "body-1"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai put the body on the next slide"
+      }
+    ],
+    parseResult: {
+      sourceType: "html",
+      fileName: "chemistry.html",
+      title: "chemistry",
+      pages: [{ pageNumber: 1, title: "chemistry", blockIds: ["knowledge-title", "topic-title", "formula-title", "formula-1", "body-1"] }],
+      blocks: [
+        {
+          id: "knowledge-title",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "Knowledge List",
+          visibility: "student",
+          groupHint: "summary",
+          headingStrength: "strong",
+          headingLevel: 2,
+          pageBreakPolicy: "soft",
+          sectionBoundary: false,
+          semanticRole: "summaryTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none",
+          titleKind: "structural"
+        },
+        {
+          id: "topic-title",
+          sourcePage: 1,
+          order: 2,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "Properties of sulfuric acid",
+          visibility: "student",
+          groupHint: "summary",
+          headingStrength: "soft",
+          headingLevel: 2,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "topicTitle",
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none",
+          titleKind: "structural"
+        },
+        {
+          id: "formula-title",
+          sourcePage: 1,
+          order: 3,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "Reaction with carbon",
+          visibility: "student",
+          groupHint: "summary",
+          headingStrength: "soft",
+          headingLevel: 3,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "promptTitle",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          titleKind: "cue"
+        },
+        {
+          id: "formula-1",
+          sourcePage: 1,
+          order: 4,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "C + 2H2SO4 = CO2 + 2SO2 + 2H2O",
+          visibility: "student",
+          groupHint: "summary",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          formula: {
+            sourceFormat: "omml" as const,
+            ommlXml:
+              "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>C + 2H2SO4 = CO2 + 2SO2 + 2H2O</m:t></m:r></m:oMath>",
+            textFallback: "C + 2H2SO4 = CO2 + 2SO2 + 2H2O",
+            displayMode: "block" as const,
+            formulaType: "chemistry" as const
+          }
+        },
+        {
+          id: "body-1",
+          sourcePage: 1,
+          order: 5,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "Concentrated sulfuric acid shows strong oxidizing properties in this reaction.",
+          visibility: "student",
+          groupHint: "summary",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none"
+        }
+      ],
+      assets: [],
+      warnings: []
+    },
+    typography: { bodyFontPt: 18, titleFontPt: 30, tableFontPt: 16, captionFontPt: 12 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "chemistry"
+  });
+
+  assert.equal(finalized.length, 1);
+  assert.deepEqual(finalized[0].blockIds, ["knowledge-title", "topic-title", "formula-title", "formula-1", "body-1"]);
+}
+
+function testChemistryAcceptedStageShellMergesWithFollowingTaskContent() {
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "",
+        titleBlockId: "think-stage",
+        blockIds: ["think-stage", "think-cue"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai made the think stage a shell slide"
+      },
+      {
+        slideId: "",
+        titleBlockId: "task-title",
+        blockIds: ["task-title", "task-body-1", "task-body-2"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai moved the task content to the next slide"
+      }
+    ],
+    parseResult: {
+      sourceType: "html",
+      fileName: "chemistry.html",
+      title: "chemistry",
+      pages: [{ pageNumber: 1, title: "chemistry", blockIds: ["think-stage", "think-cue", "task-title", "task-body-1", "task-body-2"] }],
+      blocks: [
+        {
+          id: "think-stage",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "（二）“思”环节设计",
+          visibility: "student",
+          groupHint: "think",
+          headingStrength: "strong",
+          headingLevel: 1,
+          pageBreakPolicy: "hard",
+          sectionBoundary: true,
+          semanticRole: "stageTitle",
+          topicStart: false,
+          taskLevel: 1,
+          visualWeight: "none",
+          titleKind: "structural"
+        },
+        {
+          id: "think-cue",
+          sourcePage: 1,
+          order: 2,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "任务：",
+          visibility: "student",
+          groupHint: "think",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "think-stage"
+        },
+        {
+          id: "task-title",
+          sourcePage: 1,
+          order: 3,
+          blockKind: "title",
+          editableLevel: "text",
+          canSplit: false,
+          rawText: "阅读课本，勾画硫酸的性质",
+          visibility: "student",
+          groupHint: "think",
+          headingStrength: "soft",
+          headingLevel: 2,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "topicTitle",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          titleKind: "structural",
+          parentHeadingId: "think-stage"
+        },
+        {
+          id: "task-body-1",
+          sourcePage: 1,
+          order: 4,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "1.阅读课本P4，勾画出硫酸的用途、制备原料以及工业制硫酸的过程。",
+          visibility: "student",
+          groupHint: "think",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "think-stage"
+        },
+        {
+          id: "task-body-2",
+          sourcePage: 1,
+          order: 5,
+          blockKind: "paragraph",
+          editableLevel: "text",
+          canSplit: true,
+          rawText: "2.阅读课本P5，勾画出硫酸的物理、化学性质。",
+          visibility: "student",
+          groupHint: "think",
+          headingStrength: "none",
+          headingLevel: 0,
+          pageBreakPolicy: "auto",
+          sectionBoundary: false,
+          semanticRole: "bodyText",
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none",
+          parentHeadingId: "think-stage"
+        }
+      ],
+      assets: [],
+      warnings: []
+    },
+    typography: { bodyFontPt: 18, titleFontPt: 30, tableFontPt: 16, captionFontPt: 12 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "chemistry"
+  });
+
+  assert.equal(finalized.length, 1);
+  assert.deepEqual(finalized[0].blockIds, ["think-stage", "think-cue", "task-title", "task-body-1", "task-body-2"]);
+}
+
+function chemistryStageTitleBlock(id: string, order: number, rawText: string, groupHint: "think" | "evaluate" | "check") {
+  return {
+    id,
+    sourcePage: 1,
+    order,
+    blockKind: "title" as const,
+    editableLevel: "text" as const,
+    canSplit: false,
+    rawText,
+    visibility: "student" as const,
+    groupHint,
+    headingStrength: "strong" as const,
+    headingLevel: 2,
+    pageBreakPolicy: "soft" as const,
+    sectionBoundary: false,
+    semanticRole: "stageTitle" as const,
+    topicStart: false,
+    taskLevel: 1,
+    visualWeight: "none" as const,
+    titleKind: "structural" as const
+  };
+}
+
+function biologyTextBlock(params: {
+  id: string;
+  order: number;
+  rawText: string;
+  blockKind?: "title" | "paragraph";
+  semanticRole?: "stageTitle" | "topicTitle" | "taskTitle" | "promptTitle" | "bodyText";
+  groupHint?: "think" | "discuss" | "present" | "evaluate" | "check" | "general";
+  headingLevel?: number;
+  parentHeadingId?: string;
+}) {
+  const blockKind = params.blockKind ?? "paragraph";
+  return {
+    id: params.id,
+    sourcePage: 1,
+    order: params.order,
+    blockKind,
+    editableLevel: "text" as const,
+    canSplit: blockKind !== "title",
+    rawText: params.rawText,
+    visibility: "student" as const,
+    groupHint: params.groupHint ?? "general",
+    headingStrength: blockKind === "title" ? ("strong" as const) : ("none" as const),
+    headingLevel: params.headingLevel ?? (blockKind === "title" ? 1 : 0),
+    pageBreakPolicy: params.semanticRole === "stageTitle" ? ("hard" as const) : ("auto" as const),
+    sectionBoundary: params.semanticRole === "stageTitle",
+    semanticRole: params.semanticRole ?? "bodyText",
+    topicStart: params.semanticRole === "stageTitle",
+    taskLevel: params.semanticRole === "stageTitle" ? 1 : 0,
+    visualWeight: "none" as const,
+    ...(blockKind === "title" ? { titleKind: "structural" as const } : {}),
+    ...(params.parentHeadingId ? { parentHeadingId: params.parentHeadingId } : {})
+  };
+}
+
+function testChemistryStageShellMergesRepeatedlyUntilContent() {
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "",
+        titleBlockId: "think-stage",
+        blockIds: ["think-stage"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai left think alone"
+      },
+      {
+        slideId: "",
+        titleBlockId: "evaluate-stage",
+        blockIds: ["evaluate-stage"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai left evaluate alone"
+      },
+      {
+        slideId: "",
+        titleBlockId: "check-stage",
+        blockIds: ["check-stage"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai left check alone"
+      },
+      {
+        slideId: "",
+        titleBlockId: "check-task",
+        blockIds: ["check-task", "check-body"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai finally put content next"
+      }
+    ],
+    parseResult: {
+      sourceType: "html",
+      fileName: "chemistry.html",
+      title: "chemistry",
+      pages: [
+        {
+          pageNumber: 1,
+          title: "chemistry",
+          blockIds: ["think-stage", "evaluate-stage", "check-stage", "check-task", "check-body"]
+        }
+      ],
+      blocks: [
+        chemistryStageTitleBlock("think-stage", 1, "（二）“思”环节设计", "think"),
+        chemistryStageTitleBlock("evaluate-stage", 2, "（五）“评”环节设计", "evaluate"),
+        chemistryStageTitleBlock("check-stage", 3, "（六）“检”环节设计", "check"),
+        {
+          id: "check-task",
+          sourcePage: 1,
+          order: 4,
+          blockKind: "title" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "完成硫酸性质检测题",
+          visibility: "student" as const,
+          groupHint: "check" as const,
+          headingStrength: "soft" as const,
+          headingLevel: 3,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "topicTitle" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          titleKind: "structural" as const,
+          parentHeadingId: "check-stage"
+        },
+        {
+          id: "check-body",
+          sourcePage: 1,
+          order: 5,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: true,
+          rawText: "写出硫酸与铜、碳反应的化学方程式，并说明浓硫酸体现出的性质。",
+          visibility: "student" as const,
+          groupHint: "check" as const,
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          parentHeadingId: "check-stage"
+        }
+      ],
+      assets: [],
+      warnings: []
+    },
+    typography: { bodyFontPt: 18, titleFontPt: 30, tableFontPt: 16, captionFontPt: 12 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "chemistry"
+  });
+
+  assert.equal(finalized.length, 2);
+  assert.deepEqual(finalized[0].blockIds, ["think-stage"]);
+  assert.deepEqual(finalized[1].blockIds, ["evaluate-stage", "check-stage", "check-task", "check-body"]);
+}
+
+function testBiologyStageTitleOnlyAbsorbsSameStageCue() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-stage", "think-cue", "read-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-stage",
+        order: 1,
+        rawText: "（二）“思”环节设计（10分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "think-cue",
+        order: 2,
+        rawText: "思：",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "think",
+        headingLevel: 2,
+        parentHeadingId: "think-stage"
+      }),
+      biologyTextBlock({
+        id: "read-task",
+        order: 3,
+        rawText: "阅读教材，完成动物细胞培养过程和条件的梳理。",
+        groupHint: "think",
+        parentHeadingId: "think-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+  const slides = [makeLayoutSlide(1, ["think-stage"], parseResult), makeLayoutSlide(2, ["think-cue", "read-task"], parseResult)];
+
+  const repaired = __planTestUtils.repairBiologyStageTitleOnlyLayoutSlides(slides as any, parseResult as any);
+
+  assert.deepEqual(repaired[0].placementSequence, ["think-stage", "think-cue", "read-task"]);
+}
+
+function testBiologyClosingThinkPromptDoesNotAbsorbNextStageTitle() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-close", "discuss-stage", "discuss-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-close",
+        order: 1,
+        rawText: "【思】最后2分钟ppt展示答案，老师根据课堂巡视结果，酌情看对答案进行点评。",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "think",
+        headingLevel: 2,
+        parentHeadingId: "think-stage"
+      }),
+      biologyTextBlock({
+        id: "discuss-stage",
+        order: 2,
+        rawText: "（三）“议”环节设计（7分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "discuss"
+      }),
+      biologyTextBlock({
+        id: "discuss-task",
+        order: 3,
+        rawText: "小组讨论植物组织培养和动物细胞培养的相同点与不同点。",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+  const slides = [makeLayoutSlide(1, ["think-close"], parseResult), makeLayoutSlide(2, ["discuss-stage", "discuss-task"], parseResult)];
+
+  const repaired = __planTestUtils.repairBiologyTeachingStageContinuationLayoutSlides(slides as any, parseResult as any);
+
+  assert.deepEqual(repaired[0].placementSequence, ["think-close"]);
+  assert.deepEqual(repaired[1].placementSequence, ["discuss-stage", "discuss-task"]);
+}
+
+function testBiologyDiscussStageTitleStartsOwnSlide() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-close", "discuss-stage", "discuss-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-close",
+        order: 1,
+        rawText: "【思】最后2分钟讨论并展示答案。",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "discuss-stage",
+        order: 2,
+        rawText: "（三）“议”环节设计（7分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "discuss"
+      }),
+      biologyTextBlock({
+        id: "discuss-task",
+        order: 3,
+        rawText: "小组讨论植物组织培养和动物细胞培养的相同点与不同点。",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+  const slides = [makeLayoutSlide(1, ["think-close"], parseResult), makeLayoutSlide(2, ["discuss-stage", "discuss-task"], parseResult)];
+  const repaired = __planTestUtils.repairBiologyTeachingStageContinuationLayoutSlides(slides as any, parseResult as any);
+
+  assert.deepEqual(repaired[0].placementSequence, ["think-close"]);
+  assert.deepEqual(repaired[1].placementSequence, ["discuss-stage", "discuss-task"]);
+}
+
+function testBiologyBodyParagraphDiscussWordsDoNotCreateBoundary() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-stage", "body-1", "body-2"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-stage",
+        order: 1,
+        rawText: "（二）“思”环节设计（10分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "body-1",
+        order: 2,
+        rawText: "讨论动物细胞培养条件，并记录关键结论。",
+        groupHint: "think",
+        parentHeadingId: "think-stage"
+      }),
+      biologyTextBlock({
+        id: "body-2",
+        order: 3,
+        rawText: "根据以上建议完善答案。",
+        groupHint: "think",
+        parentHeadingId: "think-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+  const slides = [makeLayoutSlide(1, ["think-stage"], parseResult), makeLayoutSlide(2, ["body-1", "body-2"], parseResult)];
+  const repaired = __planTestUtils.repairBiologyTeachingStageContinuationLayoutSlides(slides as any, parseResult as any);
+
+  assert.equal(repaired.length, 1);
+  assert.deepEqual(repaired[0].placementSequence, ["think-stage", "body-1", "body-2"]);
+}
+
+function testBiologyTrueStageTitlesAreHardBoundaries() {
+  for (const [stageId, rawText, groupHint] of [
+    ["discuss-stage", "（三）“议”环节设计（7分钟）", "discuss"],
+    ["present-stage", "（四）“展”环节设计（7分钟）", "present"],
+    ["evaluate-stage", "（五）“评”环节设计（10分钟）", "evaluate"],
+    ["check-stage", "（六）“检”环节设计（5分钟）", "check"]
+  ] as const) {
+    const parseResult = {
+      sourceType: "html" as const,
+      fileName: "biology.html",
+      title: "biology",
+      pages: [{ pageNumber: 1, title: "biology", blockIds: ["previous-body", stageId, "stage-task"] }],
+      blocks: [
+        biologyTextBlock({
+          id: "previous-body",
+          order: 1,
+          rawText: "上一环节收尾提示。",
+          groupHint: "think",
+          parentHeadingId: "think-stage"
+        }),
+        biologyTextBlock({
+          id: stageId,
+          order: 2,
+          rawText,
+          blockKind: "title",
+          semanticRole: "stageTitle",
+          groupHint
+        }),
+        biologyTextBlock({
+          id: "stage-task",
+          order: 3,
+          rawText: "本环节任务说明。",
+          groupHint,
+          parentHeadingId: stageId
+        })
+      ],
+      assets: [],
+      warnings: []
+    };
+    const slides = [makeLayoutSlide(1, ["previous-body"], parseResult), makeLayoutSlide(2, [stageId, "stage-task"], parseResult)];
+    const repaired = __planTestUtils.compactChemistryLikeShortLayoutSlides(slides as any, parseResult as any, { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 }, "classroom", "biology");
+
+    assert.deepEqual(repaired[0].placementSequence, ["previous-body"]);
+    assert.deepEqual(repaired[1].placementSequence, [stageId, "stage-task"]);
+  }
+}
+
+function testBiologyDiscussStageIsNotMergedByChemistryLikeCompaction() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-close", "discuss-stage", "discuss-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-close",
+        order: 1,
+        rawText: "【思】最后2分钟ppt展示答案，老师根据课堂巡视结果，酌情看对答案进行点评。",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "discuss-stage",
+        order: 2,
+        rawText: "（三）“议”环节设计（7分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "discuss"
+      }),
+      biologyTextBlock({
+        id: "discuss-task",
+        order: 3,
+        rawText: "教师指令及ppt展示指令：",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+
+  const slides = [makeLayoutSlide(1, ["think-close"], parseResult), makeLayoutSlide(2, ["discuss-stage", "discuss-task"], parseResult)];
+  const repaired = __planTestUtils.compactChemistryLikeShortLayoutSlides(
+    slides as any,
+    parseResult as any,
+    { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 },
+    "classroom",
+    "biology"
+  );
+
+  assert.equal(repaired.length, 2);
+  assert.deepEqual(repaired[0].placementSequence, ["think-close"]);
+  assert.deepEqual(repaired[1].placementSequence, ["discuss-stage", "discuss-task"]);
+}
+
+function testBiologyDiscussStageNonLeadingTitleStillBlocksCompaction() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-close", "short-cue", "discuss-stage", "discuss-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-close",
+        order: 1,
+        rawText: "【思】最后2分钟ppt展示答案，老师根据课堂巡视结果，酌情看对答案进行点评。",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "short-cue",
+        order: 2,
+        rawText: "教师指令：",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      }),
+      biologyTextBlock({
+        id: "discuss-stage",
+        order: 3,
+        rawText: "（三）“议”环节设计（7分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "discuss"
+      }),
+      biologyTextBlock({
+        id: "discuss-task",
+        order: 4,
+        rawText: "思考并总结植物组织培养和动物细胞培养，根据表格填写不同点和相同点",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+  const slides = [makeLayoutSlide(1, ["think-close", "short-cue"], parseResult), makeLayoutSlide(2, ["discuss-stage", "discuss-task"], parseResult)];
+  const repaired = __planTestUtils.compactChemistryLikeShortLayoutSlides(
+    slides as any,
+    parseResult as any,
+    { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 },
+    "classroom",
+    "biology"
+  );
+
+  assert.equal(repaired.length, 2);
+  assert.deepEqual(repaired[0].placementSequence, ["think-close", "short-cue"]);
+  assert.deepEqual(repaired[1].placementSequence, ["discuss-stage", "discuss-task"]);
+}
+
+function testBiologyDiscussStageIsNotMergedByChemistryShellPlannedSlideRepair() {
+  const parseResult = {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [{ pageNumber: 1, title: "biology", blockIds: ["think-close", "discuss-stage", "discuss-task"] }],
+    blocks: [
+      biologyTextBlock({
+        id: "think-close",
+        order: 1,
+        rawText: "【思】最后2分钟ppt展示答案，老师根据课堂巡视结果，酌情看对答案进行点评。",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "think"
+      }),
+      biologyTextBlock({
+        id: "discuss-stage",
+        order: 2,
+        rawText: "（三）“议”环节设计（7分钟）",
+        blockKind: "title",
+        semanticRole: "stageTitle",
+        groupHint: "discuss"
+      }),
+      biologyTextBlock({
+        id: "discuss-task",
+        order: 3,
+        rawText: "教师指令及ppt展示指令：",
+        blockKind: "title",
+        semanticRole: "promptTitle",
+        groupHint: "discuss",
+        parentHeadingId: "discuss-stage"
+      })
+    ],
+    assets: [],
+    warnings: []
+  };
+
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "slide-1",
+        titleBlockId: "think-close",
+        blockIds: ["think-close"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "think wrap-up"
+      },
+      {
+        slideId: "slide-2",
+        titleBlockId: "discuss-stage",
+        blockIds: ["discuss-stage", "discuss-task"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "discuss stage"
+      }
+    ],
+    parseResult: parseResult as any,
+    typography: { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "biology"
+  });
+
+  assert.equal(finalized.length, 2);
+  assert.deepEqual(finalized[0].blockIds, ["think-close"]);
+  assert.deepEqual(finalized[1].blockIds, ["discuss-stage", "discuss-task"]);
+}
+
+function testChemistryTitleShellAbsorbsContentPrefixWhenNextSlideIsTooLarge() {
+  const longTail = "Long chemistry explanation. ".repeat(80);
+  const finalized = __planTestUtils.finalizePlannedSlides({
+    plannedSlides: [
+      {
+        slideId: "",
+        titleBlockId: "knowledge-title",
+        blockIds: ["knowledge-title", "topic-title"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "ai left only chemistry headings"
+      },
+      {
+        slideId: "",
+        titleBlockId: "sub-title",
+        blockIds: ["sub-title", "first-body", "long-tail"],
+        teacherNoteIds: [],
+        templateId: undefined,
+        reason: "next chemistry group is too large as a whole"
+      }
+    ],
+    parseResult: {
+      sourceType: "html",
+      fileName: "chemistry.html",
+      title: "chemistry",
+      pages: [{ pageNumber: 1, title: "chemistry", blockIds: ["knowledge-title", "topic-title", "sub-title", "first-body", "long-tail"] }],
+      blocks: [
+        {
+          id: "knowledge-title",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "title" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "【知识清单】",
+          visibility: "student" as const,
+          groupHint: "summary" as const,
+          headingStrength: "strong" as const,
+          headingLevel: 2,
+          pageBreakPolicy: "soft" as const,
+          sectionBoundary: false,
+          semanticRole: "summaryTitle" as const,
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          titleKind: "structural" as const
+        },
+        {
+          id: "topic-title",
+          sourcePage: 1,
+          order: 2,
+          blockKind: "title" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "一、硫酸的性质及工业制法",
+          visibility: "student" as const,
+          groupHint: "summary" as const,
+          headingStrength: "soft" as const,
+          headingLevel: 2,
+          pageBreakPolicy: "soft" as const,
+          sectionBoundary: false,
+          semanticRole: "topicTitle" as const,
+          topicStart: true,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          titleKind: "structural" as const
+        },
+        {
+          id: "sub-title",
+          sourcePage: 1,
+          order: 3,
+          blockKind: "title" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "1.硫酸的工业制法",
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          headingStrength: "soft" as const,
+          headingLevel: 3,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "topicTitle" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          titleKind: "structural" as const
+        },
+        {
+          id: "first-body",
+          sourcePage: 1,
+          order: 4,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: true,
+          rawText: "硫酸是重要的化工原料，可用于生产化肥、农药、染料和盐类等。",
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const
+        },
+        {
+          id: "long-tail",
+          sourcePage: 1,
+          order: 5,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: true,
+          rawText: longTail,
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const
+        }
+      ],
+      assets: [],
+      warnings: []
+    },
+    typography: { bodyFontPt: 18, titleFontPt: 30, tableFontPt: 16, captionFontPt: 12 },
+    designProfile: "classroom",
+    preserveAiBoundaries: true,
+    profile: "chemistry"
+  });
+
+  assert.deepEqual(finalized[0].blockIds.slice(0, 4), ["knowledge-title", "topic-title", "sub-title", "first-body"]);
+  assert.ok(finalized[0].blockIds.includes("first-body"));
+}
+
+async function testChemistryStageTitleStaysWithOwnBodyInLayoutPlan() {
+  await withTempDir("chemistry-stage-with-body", async (dir) => {
+    const filePath = path.join(dir, "stage.html");
+    await writeFile(
+      filePath,
+      `<html><body><h1>（一）“导”环节设计（2分钟）</h1><p>展示浓硫酸试剂瓶，提问为什么硫酸被称为工业之母。</p></body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "stage.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({ parseResult, request: mockRequest(), logger: new TaskLogger() });
+    const stageSlide = plan.slides.find((slide) => slide.title.includes("导"));
+    assert.ok(stageSlide);
+    assert.ok(stageSlide.sourceSequence.length >= 2);
+    const stageBlocks = stageSlide.sourceSequence
+      .map((id) => parseResult.blocks.find((block) => block.id === id))
+      .filter(Boolean);
+    assert.ok(stageBlocks.some((block) => block?.semanticRole === "stageTitle"));
+    assert.ok(stageBlocks.some((block) => block?.blockKind === "paragraph"));
+  });
 }
 
 function testAiAcceptedSparseTitleShellPullsFollowingBody() {
@@ -2400,21 +4173,21 @@ async function testChineseKnowledgeTopicStartsNewSlide() {
     await writeFile(
       filePath,
       `<html><body>
-        <p>锛堜簩锛夆€滄€濃€濈幆鑺傝璁★紙8鍒嗛挓锛?/p>
-        <p>瀵兼€濓細</p>
-        <p>闃呰璇炬湰骞跺畬鎴愪笅闈㈢殑闂銆?/p>
-        <p>銆愮煡璇嗘竻鍗曘€?/p>
-        <p>涓€銆佽嚜鐒剁晫涓～鐨勫瓨鍦ㄤ笌杞寲</p>
-        <p>1.鑷劧鐣屼腑纭殑瀛樺湪</p>
+        <p>（二）“思”环节设计（8分钟）</p>
+        <p>导思：</p>
+        <p>阅读课本并完成下面的问题。</p>
+        <p>【知识清单】</p>
+        <p>一、自然界中硫的存在与转化</p>
+        <p>1.自然界中硫的存在</p>
       </body></html>`,
       "utf8"
     );
 
     const parseResult = await parseDocument({ filePath, fileName: "lesson.html", taskDir: dir });
-    const topicTitle = parseResult.blocks.find((block) => block.rawText.includes("鑷劧鐣屼腑纭?"));
+    const topicTitle = parseResult.blocks.find((block) => block.rawText === "1.自然界中硫的存在");
     assert.ok(topicTitle);
     assert.equal(topicTitle.semanticRole, "topicTitle");
-    assert.equal(topicTitle.topicStart, true);
+    assert.equal(topicTitle.topicStart, false);
 
     const { plan } = await buildLayoutPlan({ parseResult, request: mockRequest(), logger: new TaskLogger() });
     const topicSlide = plan.slides.find((slide) => slide.placements.some((placement) => placement.blockId === topicTitle.id));
@@ -2486,12 +4259,12 @@ async function testModuleTitlesCanShareSlideWhenRoomAllows() {
     await writeFile(
       filePath,
       `<html><body>
-        <p>銆愯绋嬫爣鍑嗐€?/p>
-        <p>鐞嗚В纭厓绱犱笉鍚屼环鎬佷箣闂寸殑杞寲銆?/p>
-        <p>銆愬涔犵洰鏍囥€?/p>
-        <p>鑳藉鍐欏嚭鍏稿瀷鍚～鐗╄川涔嬮棿鐨勮浆鍖栧叧绯汇€?/p>
-        <p>銆愰噸鐐归毦鐐广€?/p>
-        <p>鐞嗚В姘у寲杩樺師瑙嗚涓嬬殑杞寲瑙勫緥銆?/p>
+        <p>【课程标准】</p>
+        <p>理解硫元素不同价态之间的转化。</p>
+        <p>【学习目标】</p>
+        <p>能够写出典型含硫物质之间的转化关系。</p>
+        <p>【重点难点】</p>
+        <p>理解氧化还原视角下的转化规律。</p>
       </body></html>`,
       "utf8"
     );
@@ -2829,15 +4602,15 @@ async function testChineseTeachingCueIsRecognizedAsPromptTitle() {
     await writeFile(
       filePath,
       `<html><body>
-        <p>涓夈€佲€滆鈥濈幆鑺傝璁?/p>
-        <p>鈥滃睍鈥濃€滆瘎鈥濈瑪璁板尯</p>
-        <p>璁板綍鍚屽灞曠ず涓殑鍏抽敭璁烘嵁涓庣偣璇勬剰瑙併€?/p>
+        <p>三、“议”环节设计</p>
+        <p>“展”“评”笔记区</p>
+        <p>记录同学展示中的关键论据与点评意见。</p>
       </body></html>`,
       "utf8"
     );
 
     const parseResult = await parseDocument({ filePath, fileName: "lesson.html", taskDir: dir });
-    const cue = parseResult.blocks.find((block) => block.rawText.includes("绗旇鍖?"));
+    const cue = parseResult.blocks.find((block) => block.rawText === "“展”“评”笔记区");
     assert.ok(cue);
     assert.equal(cue.blockKind, "title");
     assert.equal(cue.semanticRole, "promptTitle");
@@ -2851,33 +4624,33 @@ async function testAlphabeticSubtitlesAreRecognizedAndCueStaysAttached() {
     await writeFile(
       filePath,
       `<html><body>
-        <p>鍥涖€佲€滃睍鈥濃€滆瘎鈥濈瑪璁板尯</p>
-        <p>2.绗?娈垫鍥寸粫鈥滈椀鍑垛€濅粠鍝袱涓眰娆″彊杩扮殑锛熸湁浣曚綔鐢紵</p>
-        <p>a.绾电殑鏂归潰锛?/p>
-        <p>锛堢敓瀛╁叚鏈堚€斺€旇嚦浜庢垚绔嬶級</p>
-        <p>鍝佹瀽锛?/p>
-        <p>鈶犵埗姝绘瘝瀚侊紝鍐欌€滆含浜叉姎鍏烩€濈殑鍘熷洜锛涘鐥呬笉琛岋紝鍐欌€滆含浜叉姎鍏烩€濈殑涓嶆槗銆?/p>
-        <p>b.妯殑鏂归潰锛氾紙澶栥€佸唴锛?/p>
-        <p>鏃㈡棤鈥斺€斾集鍙?/p>
+        <p>四、“展”“评”笔记区</p>
+        <p>2.第七段围绕“盐析”从哪两个层次阐述的，有何作用？</p>
+        <p>a.纵的方面：</p>
+        <p>（生物六部——至于成立）</p>
+        <p>品析：</p>
+        <p>①父母婚姻，写“挚亲抹舍”的原因；多病不行，写“挚亲抹舍”的不易。</p>
+        <p>b.横的方面：（外、内）</p>
+        <p>既无——依存</p>
       </body></html>`,
       "utf8"
     );
 
     const parseResult = await parseDocument({ filePath, fileName: "lesson.html", taskDir: dir });
-    const alphaA = parseResult.blocks.find((block) => block.rawText.includes("a.绾电殑鏂归潰"));
-    const cue = parseResult.blocks.find((block) => block.rawText.includes("鍝佹瀽"));
-    const alphaB = parseResult.blocks.find((block) => block.rawText.includes("b.妯殑鏂归潰"));
+    const alphaA = parseResult.blocks.find((block) => block.rawText === "a.纵的方面：");
+    const cue = parseResult.blocks.find((block) => block.rawText === "品析：");
+    const alphaB = parseResult.blocks.find((block) => block.rawText === "b.横的方面：（外、内）");
 
     assert.ok(alphaA);
     assert.ok(cue);
     assert.ok(alphaB);
     assert.equal(alphaA.blockKind, "title");
     assert.equal(alphaA.semanticRole, "promptTitle");
-    assert.equal(alphaA.headingLevel, 3);
+    assert.equal(alphaA.headingLevel, 2);
     assert.equal(alphaA.titleKind, "structural");
     assert.equal(alphaB.blockKind, "title");
     assert.equal(alphaB.semanticRole, "promptTitle");
-    assert.equal(alphaB.headingLevel, 3);
+    assert.equal(alphaB.headingLevel, 2);
     assert.equal(alphaB.titleKind, "structural");
     assert.equal(cue.blockKind, "title");
     assert.equal(cue.semanticRole, "promptTitle");
@@ -3759,6 +5532,1153 @@ async function testLongEvaluationTaskSplitsByCapacity() {
   });
 }
 
+function biologyQuestionRepairParseResult(): any {
+  return {
+    sourceType: "html" as const,
+    fileName: "biology.html",
+    title: "biology",
+    pages: [
+      {
+        pageNumber: 1,
+        title: "biology",
+        blockIds: ["stage-1", "task-1", "stem-1", "opt-a", "opt-b", "opt-c", "opt-d", "ans-1", "next-stem", "next-a", "next-b", "next-c", "next-d"]
+      }
+    ],
+    blocks: [
+      {
+        id: "stage-1",
+        sourcePage: 1,
+        order: 1,
+        blockKind: "title" as const,
+        editableLevel: "text" as const,
+        canSplit: false,
+        rawText: "（六）“检”环节设计（5分钟）",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "strong" as const,
+        headingLevel: 1,
+        pageBreakPolicy: "hard" as const,
+        sectionBoundary: true,
+        semanticRole: "stageTitle" as const,
+        topicStart: true,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      {
+        id: "task-1",
+        sourcePage: 1,
+        order: 2,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "完成学习指导对应练习。",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      {
+        id: "stem-1",
+        sourcePage: 1,
+        order: 3,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[典例] 下列关于动物细胞培养的叙述，错误的是( )",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      ...(["A．甲", "B．乙", "C．丙", "D．丁"] as const).map((text, index) => ({
+        id: ["opt-a", "opt-b", "opt-c", "opt-d"][index],
+        sourcePage: 1,
+        order: 4 + index,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: text,
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      })),
+      {
+        id: "ans-1",
+        sourcePage: 1,
+        order: 8,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[答案] D",
+        visibility: "student" as const,
+        groupHint: "general" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      {
+        id: "next-stem",
+        sourcePage: 1,
+        order: 9,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[典例2] 下列关于干细胞的叙述，正确的是( )",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      ...(["A．甲2", "B．乙2", "C．丙2", "D．丁2"] as const).map((text, index) => ({
+        id: ["next-a", "next-b", "next-c", "next-d"][index],
+        sourcePage: 1,
+        order: 10 + index,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: text,
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      }))
+    ],
+    assets: [],
+    warnings: []
+  };
+}
+
+type TestBlock = { id: string; order: number; blockKind: string; rawText: string; semanticRole: string };
+
+function makeLayoutSlide(order: number, blockIds: string[], parseResult: { blocks: TestBlock[] }) {
+  const blocks = parseResult.blocks.filter((block) => blockIds.includes(block.id)).sort((a, b) => a.order - b.order);
+  return {
+    slideId: `slide-${order}`,
+    order,
+    sourcePage: 1,
+    title: blocks.find((block) => block.blockKind === "title")?.rawText ?? "",
+    templateId: "titleThenBodyCompact" as const,
+    designProfile: "classroom" as const,
+    placements: blocks.map((block, index) => ({
+      blockId: block.id,
+      regionId: `stack_${index + 1}`,
+      frame: { x: 0.07, y: 0.07 + index * 0.1, w: 0.86, h: 0.08 }
+    })),
+    sourceSequence: blocks.map((block) => block.id),
+    placementSequence: blocks.map((block) => block.id),
+    preserveReadingOrderApplied: true,
+    mergeAttempted: true,
+    mergeSucceeded: true,
+    semanticRoles: Array.from(new Set(blocks.map((block) => block.semanticRole))),
+    bodyFontPt: 24,
+    visualScale: 1,
+    fontConsistencyPreserved: true,
+    teacherNoteIds: [],
+    warnings: [],
+    overflowHandled: false,
+    fallbackUsed: false
+  };
+}
+
+function testBiologyQuestionUnitMovesWholeQuestionToNextSlide() {
+  const parseResult = biologyQuestionRepairParseResult();
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["stage-1", "task-1", "stem-1"], parseResult),
+    makeLayoutSlide(2, ["opt-a", "opt-b", "opt-c", "opt-d", "ans-1"], parseResult)
+  ];
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, parseResult as any, typography, "classroom");
+  assert.deepEqual(repaired[0].placementSequence, ["stage-1", "task-1"]);
+  assert.deepEqual(repaired[1].placementSequence.slice(0, 5), ["stem-1", "opt-a", "opt-b", "opt-c", "opt-d"]);
+}
+
+async function testPptExportPreservesUnderlinedInlineTextRuns() {
+  await withTempDir("ppt-inline-underline", async (dir) => {
+    const outputPath = path.join(dir, "inline-underline.pptx");
+    const parseResult = {
+      sourceType: "docx" as const,
+      fileName: "inline-underline.docx",
+      title: "Inline Underline",
+      pages: [{ pageNumber: 1, title: "Inline Underline", blockIds: ["underline-block"] }],
+      blocks: [
+        {
+          id: "underline-block",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "培养动物细胞一般会使用__________________液体培养基。",
+          rawHtml: "<p>培养动物细胞一般会使用__________________液体培养基。</p>",
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          inlineSegments: [
+            { kind: "text" as const, text: "培养动物细胞一般会使用" },
+            { kind: "text" as const, text: "__________________", underline: true },
+            { kind: "text" as const, text: "液体培养基。" }
+          ]
+        }
+      ],
+      assets: [],
+      warnings: []
+    };
+
+    await exportLayoutPlanToPptx({
+      parseResult,
+      layoutPlan: {
+        subject: "biology",
+        designProfile: "classroom",
+        paginationSource: "deterministic",
+        aiPaginationAccepted: false,
+        slides: [
+          {
+            slideId: "slide-1",
+            order: 1,
+            sourcePage: 1,
+            title: "",
+            templateId: "stackedReadingOrderCompact",
+            designProfile: "classroom",
+            placements: [{ blockId: "underline-block", regionId: "stack_1", frame: { x: 0.1, y: 0.2, w: 0.72, h: 0.16 } }],
+            sourceSequence: ["underline-block"],
+            placementSequence: ["underline-block"],
+            preserveReadingOrderApplied: true,
+            mergeAttempted: false,
+            mergeSucceeded: true,
+            semanticRoles: ["bodyText" as const],
+            bodyFontPt: 18,
+            visualScale: 1,
+            fontConsistencyPreserved: true,
+            teacherNoteIds: [],
+            warnings: [],
+            overflowHandled: false,
+            fallbackUsed: false
+          }
+        ],
+        typography: { bodyFontPt: 18, titleFontPt: 28, tableFontPt: 14, captionFontPt: 11 },
+        mergeStats: { attempted: 0, succeeded: 0, splitDueToFontFloor: 0, splitDueToVisualMinSize: 0, splitDueToTrueOverflow: 0 },
+        warnings: [],
+        overflowHandled: false,
+        fallbackUsed: false
+      },
+      outputPath
+    });
+
+    const zip = await JSZip.loadAsync(await readFile(outputPath));
+    const slideXml = (await zip.file("ppt/slides/slide1.xml")?.async("string")) ?? "";
+    assert.match(slideXml, /u="sng"/);
+  });
+}
+
+async function testEnglishLongMixedExplanationAvoidsCompactLayout() {
+  await withTempDir("english-long-mixed-explanation", async (dir) => {
+    const filePath = path.join(dir, "english-long-mixed.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>2.重点句子</p>
+        <p>That's what Roots & Shoots is all about: the value and importance of each individual. Jane Goodall believes that the most important thing is that: "Every individual matters. Every individual has a role to play. Every individual makes a difference."</p>
+        <p>翻译：这就是“根与芽”的全部意义：每个个体的价值和重要性。珍・古道尔认为最重要的一点是：“每个个体都很重要。每个个体都能发挥作用。每个个体都能带来改变。”</p>
+        <p>第一句：That's what...（表语从句），冒号后解释“全部意义”。</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-long-mixed.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    assert.ok(plan.slides.length >= 1);
+    const contentSlide = plan.slides.find((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("Roots & Shoots");
+      })
+    );
+    assert.ok(contentSlide);
+    assert.notEqual(contentSlide.templateId, "stackedReadingOrderCompact");
+  });
+}
+
+async function testEnglishShellAbsorptionDoesNotStealBodyInstructions() {
+  await withTempDir("english-shell-absorption-body-guard", async (dir) => {
+    const filePath = path.join(dir, "english-shell-absorption-body-guard.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>二：“思”环节设计：</p>
+        <p>导思（3min）：</p>
+        <p>1.阅读P115Lesson1单词，勾画并背记重点单词和短语并写出汉语意思；</p>
+        <p>2.词汇的应用，用单词简单造句；</p>
+        <p>3.阅读P31课文，画出重点单词和短语并识记</p>
+        <p>4.学生画出自己有疑问的单词、短语和句子</p>
+        <p>（PPT展示词变形的学法指导）</p>
+        <p>【导学流程】</p>
+        <p>一.基础感知</p>
+        <p>I. 词汇变形</p>
+        <p>1.root→roots （复数）</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-shell-absorption-body-guard.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    const thoughtSlide = plan.slides.find((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("导思（3min）");
+      })
+    );
+    assert.ok(thoughtSlide);
+
+    const thoughtTexts = thoughtSlide.placements
+      .map((placement) => parseResult.blocks.find((item) => item.id === placement.blockId)?.rawText ?? "")
+      .join("\n");
+
+    assert.match(thoughtTexts, /1\.阅读P115Lesson1单词/);
+    assert.match(thoughtTexts, /2\.词汇的应用/);
+    assert.match(thoughtTexts, /3\.阅读P31课文/);
+    assert.match(thoughtTexts, /4\.学生画出自己有疑问的单词/);
+    assert.doesNotMatch(thoughtTexts, /【导学流程】/);
+  });
+}
+
+async function testEnglishPracticeCueLinesStayBodyInsteadOfPromptTitles() {
+  await withTempDir("english-practice-cue-body-lines", async (dir) => {
+    const filePath = path.join(dir, "english-practice-cue.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>② 【翻译】</p>
+        <p>1. She was deeply involved in the community activities.</p>
+        <p>2. 这份工作需要经常出差。</p>
+        <p>firm (adj. 实的；稳固的)</p>
+        <p>① We need a ______ commitment to protect the environment.</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-practice-cue.html", taskDir: dir });
+    const cue = parseResult.blocks.find((block) => block.rawText.includes("【翻译】"));
+    const vocabLine = parseResult.blocks.find((block) => block.rawText.startsWith("firm "));
+
+    assert.ok(cue);
+    assert.ok(vocabLine);
+    assert.equal(cue.blockKind, "paragraph");
+    assert.equal(cue.semanticRole, "bodyText");
+    assert.equal(vocabLine.blockKind, "paragraph");
+    assert.equal(vocabLine.semanticRole, "bodyText");
+  });
+}
+
+async function testEnglishAdditionalCueLinesStayBodyInsteadOfPromptTitles() {
+  await withTempDir("english-additional-cue-body-lines", async (dir) => {
+    const filePath = path.join(dir, "english-additional-cue.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>2. 【翻译】</p>
+        <p>answers:</p>
+        <p>organiser (n. 组织者)</p>
+        <p>IV. summary</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-additional-cue.html", taskDir: dir });
+    const translationCue = parseResult.blocks.find((block) => block.rawText.includes("【翻译】"));
+    const answerCue = parseResult.blocks.find((block) => block.rawText.toLowerCase().startsWith("answers"));
+    const vocabCue = parseResult.blocks.find((block) => block.rawText.startsWith("organiser "));
+
+    assert.ok(translationCue);
+    assert.ok(answerCue);
+    assert.ok(vocabCue);
+    assert.equal(translationCue.blockKind, "paragraph");
+    assert.equal(translationCue.semanticRole, "bodyText");
+    assert.equal(answerCue.blockKind, "paragraph");
+    assert.equal(answerCue.semanticRole, "bodyText");
+    assert.equal(vocabCue.blockKind, "paragraph");
+    assert.equal(vocabCue.semanticRole, "bodyText");
+  });
+}
+
+async function testEnglishNumberedVocabularyEntriesStayBodyInsteadOfTopicTitles() {
+  await withTempDir("english-numbered-vocabulary-entries", async (dir) => {
+    const filePath = path.join(dir, "english-numbered-vocabulary-entries.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>6．*unionn.联合会</p>
+        <p>17．headstonen.墓碑</p>
+        <p>20．work through 调整(情绪)</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-numbered-vocabulary-entries.html", taskDir: dir });
+    const unionLine = parseResult.blocks.find((block) => block.rawText.includes("*union"));
+    const headstoneLine = parseResult.blocks.find((block) => block.rawText.includes("headstone"));
+    const workThroughLine = parseResult.blocks.find((block) => block.rawText.includes("work through"));
+
+    assert.ok(unionLine);
+    assert.ok(headstoneLine);
+    assert.ok(workThroughLine);
+    assert.equal(unionLine.blockKind, "paragraph");
+    assert.equal(unionLine.semanticRole, "bodyText");
+    assert.equal(headstoneLine.blockKind, "paragraph");
+    assert.equal(headstoneLine.semanticRole, "bodyText");
+    assert.equal(workThroughLine.blockKind, "paragraph");
+    assert.equal(workThroughLine.semanticRole, "bodyText");
+  });
+}
+
+async function testEnglishVocabularyListDoesNotSplitOnMisclassifiedEntries() {
+  await withTempDir("english-vocabulary-list-no-false-split", async (dir) => {
+    const filePath = path.join(dir, "english-vocabulary-list-no-false-split.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>2．foundern.创办人，创始者</p>
+        <p>3．profitn.盈利，利润</p>
+        <p>4．pmn.下午</p>
+        <p>5．organisern.组织者，安排者</p>
+        <p>6．*unionn.联合会</p>
+        <p>7．contentedadj.满意的；满足的</p>
+        <p>8．occurvi.发生</p>
+        <p>9．make sb's dream come true(使)某人梦想成真</p>
+        <p>10．agriculturen.农业</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-vocabulary-list-no-false-split.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    assert.equal(plan.slides.length, 1);
+    const slideTexts = plan.slides[0].placements.map((placement) => parseResult.blocks.find((item) => item.id === placement.blockId)?.rawText ?? "");
+    assert.ok(slideTexts.some((text) => text.includes("*union")));
+    assert.ok(slideTexts.some((text) => text.includes("agriculture")));
+  });
+}
+
+async function testEnglishThoughtIntroKeepsFourStepsOnSameSlideWhenTheyFit() {
+  await withTempDir("english-thought-intro-four-steps", async (dir) => {
+    const filePath = path.join(dir, "english-thought-intro-four-steps.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>二：“思”环节设计：</p>
+        <p>导思（3min）：</p>
+        <p>1.阅读P115Lesson1单词，勾画并背记重点单词和短语并写出汉语意思；</p>
+        <p>2.词汇的应用，用单词简单造句；</p>
+        <p>3.阅读P31课文，画出重点单词和短语并识记</p>
+        <p>4.学生画出自己有疑问的单词、短语和句子</p>
+        <p>（PPT展示词变形的学法指导）</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-thought-intro-four-steps.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    const thoughtSlide = plan.slides.find((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("导思（3min）");
+      })
+    );
+    assert.ok(thoughtSlide);
+    const thoughtTexts = thoughtSlide.placements.map((placement) => parseResult.blocks.find((item) => item.id === placement.blockId)?.rawText ?? "");
+    assert.ok(thoughtTexts.some((text) => text.includes("3.阅读P31课文")));
+    assert.ok(thoughtTexts.some((text) => text.includes("4.学生画出自己有疑问的单词")));
+  });
+}
+
+async function testEnglishTitleShellPullsBodyBackIntoSameSlide() {
+  await withTempDir("english-title-shell-pulls-body-back", async (dir) => {
+    const filePath = path.join(dir, "english-title-shell-pulls-body-back.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>【导学流程】</p>
+        <p>一.基础感知</p>
+        <p>I. 词汇变形</p>
+        <p>1 founder (n. 创办人)</p>
+        <p>2 organiser (n. 组织者)</p>
+        <p>3 occur (vi. 发生)</p>
+        <p>4 agriculture (n. 农业)</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-title-shell-pulls-body-back.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    const shellSlide = plan.slides.find((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("I. 词汇变形");
+      })
+    );
+    assert.ok(shellSlide);
+    const slideTexts = shellSlide.placements.map((placement) => parseResult.blocks.find((item) => item.id === placement.blockId)?.rawText ?? "");
+    assert.ok(slideTexts.some((text) => text.includes("founder")));
+    assert.ok(slideTexts.some((text) => text.includes("organiser")));
+  });
+}
+
+async function testEnglishTailFragmentGetsRecoveredOrBalanced() {
+  await withTempDir("english-tail-fragment-recovery", async (dir) => {
+    const filePath = path.join(dir, "english-tail-fragment-recovery.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>II. 语境运用</p>
+        <p>① We need a firm commitment to protect the environment.</p>
+        <p>② 【翻译】</p>
+        <p>1. She was deeply involved in the community activities.</p>
+        <p>2. 这份工作需要经常出差。</p>
+        <p>答案及解析：</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-tail-fragment-recovery.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    const practiceSlides = plan.slides.filter((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("语境运用") || block?.rawText.includes("firm commitment") || block?.rawText.includes("答案及解析");
+      })
+    );
+
+    assert.ok(practiceSlides.length <= 2);
+    const sparseTail = practiceSlides[practiceSlides.length - 1];
+    assert.ok(sparseTail);
+    assert.ok(sparseTail.placements.length >= 2 || practiceSlides.length === 1);
+  });
+}
+
+async function testEnglishLongSentenceAnalysisDoesNotRecompactIntoSingleSlide() {
+  await withTempDir("english-long-sentence-analysis-no-recompact", async (dir) => {
+    const filePath = path.join(dir, "english-long-sentence-analysis.html");
+    await writeFile(
+      filePath,
+      `<html><body>
+        <p>2.重点句子</p>
+        <p>That's what Roots & Shoots is all about: the value and importance of each individual. Jane Goodall believes that the most important thing is that: "Every individual matters. Every individual has a role to play. Every individual makes a difference. You get to choose: Do you want to be a person who makes the world a better place for people, animals and the environment? Do you want to make a Roots & Shoots rooted in everyone's heart? Do you want to be a part of a community for a shared future?"</p>
+        <p>翻译：这就是“根与芽”的全部意义：每个个体的价值和重要性。珍・古道尔认为最重要的一点是：“每个个体都很重要。每个个体都能发挥作用。每个个体都能带来改变。你可以选择：你想成为一个让世界对人类、动物和环境变得更美好的人吗？你想让“根与芽”的理念根植于每个人心中吗？你想成为一个为共同未来而努力的社区的一员吗？”</p>
+        <p>句子成分与结构：</p>
+        <p>第一句：That's what...（表语从句），冒号后解释“全部意义”。</p>
+      </body></html>`,
+      "utf8"
+    );
+
+    const parseResult = await parseDocument({ filePath, fileName: "english-long-sentence-analysis.html", taskDir: dir });
+    const { plan } = await buildLayoutPlan({
+      parseResult,
+      request: { ...mockRequest(), subject: "english" as const, englishLessonType: "vocabulary" as const, layoutModel: "mock" },
+      logger: new TaskLogger()
+    });
+
+    const sentenceSlides = plan.slides.filter((slide) =>
+      slide.placements.some((placement) => {
+        const block = parseResult.blocks.find((item) => item.id === placement.blockId);
+        return block?.rawText.includes("Roots & Shoots") || block?.rawText.includes("句子成分与结构");
+      })
+    );
+    assert.ok(sentenceSlides.length >= 2);
+  });
+}
+
+async function testBiologyExportDropsSuspiciousFullSentenceUnderlineButKeepsBlank() {
+  await withTempDir("biology-suspicious-underline", async (dir) => {
+    const outputPath = path.join(dir, "biology-suspicious-underline.pptx");
+    const parseResult = {
+      sourceType: "docx" as const,
+      fileName: "biology-suspicious-underline.docx",
+      title: "Biology Suspicious Underline",
+      pages: [{ pageNumber: 1, title: "Biology Suspicious Underline", blockIds: ["bio-1", "bio-2"] }],
+      blocks: [
+        {
+          id: "bio-1",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "1.动物细胞培养指从动物体内取出相关的组织，涉及的细胞分裂为有丝分裂。",
+          rawHtml: "<p>1.动物细胞培养指从动物体内取出相关的组织，涉及的细胞分裂为有丝分裂。</p>",
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          inlineSegments: [
+            { kind: "text" as const, text: "1.动物细胞培养指从动物体内取出相关的组织，", underline: true },
+            { kind: "text" as const, text: "涉及的细胞分裂为", underline: true },
+            { kind: "text" as const, text: "有丝分裂", underline: true },
+            { kind: "text" as const, text: "。", underline: true }
+          ]
+        },
+        {
+          id: "bio-2",
+          sourcePage: 1,
+          order: 2,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "2.培养动物细胞一般会使用__________________液体培养基，也称为培养液。",
+          rawHtml: "<p>2.培养动物细胞一般会使用__________________液体培养基，也称为培养液。</p>",
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          inlineSegments: [
+            { kind: "text" as const, text: "2.培养动物细胞一般会使用", underline: true },
+            { kind: "text" as const, text: "__________________液体培养基", underline: true },
+            { kind: "text" as const, text: "，也称为培养液。", underline: true }
+          ]
+        }
+      ],
+      assets: [],
+      warnings: []
+    };
+
+    await exportLayoutPlanToPptx({
+      parseResult,
+      layoutPlan: {
+        subject: "biology",
+        designProfile: "classroom",
+        paginationSource: "deterministic",
+        aiPaginationAccepted: false,
+        slides: [
+          {
+            slideId: "slide-1",
+            order: 1,
+            sourcePage: 1,
+            title: "",
+            templateId: "stackedReadingOrderCompact",
+            designProfile: "classroom",
+            placements: [
+              { blockId: "bio-1", regionId: "stack_1", frame: { x: 0.1, y: 0.2, w: 0.72, h: 0.16 } },
+              { blockId: "bio-2", regionId: "stack_2", frame: { x: 0.1, y: 0.42, w: 0.72, h: 0.16 } }
+            ],
+            sourceSequence: ["bio-1", "bio-2"],
+            placementSequence: ["bio-1", "bio-2"],
+            preserveReadingOrderApplied: true,
+            mergeAttempted: false,
+            mergeSucceeded: true,
+            semanticRoles: ["bodyText" as const],
+            bodyFontPt: 18,
+            visualScale: 1,
+            fontConsistencyPreserved: true,
+            teacherNoteIds: [],
+            warnings: [],
+            overflowHandled: false,
+            fallbackUsed: false
+          }
+        ],
+        typography: { bodyFontPt: 18, titleFontPt: 28, tableFontPt: 14, captionFontPt: 11 },
+        mergeStats: { attempted: 0, succeeded: 0, splitDueToFontFloor: 0, splitDueToVisualMinSize: 0, splitDueToTrueOverflow: 0 },
+        warnings: [],
+        overflowHandled: false,
+        fallbackUsed: false
+      },
+      outputPath
+    });
+
+    const zip = await JSZip.loadAsync(await readFile(outputPath));
+    const slideXml = (await zip.file("ppt/slides/slide1.xml")?.async("string")) ?? "";
+    const underlineCount = (slideXml.match(/u="sng"/g) || []).length;
+    assert.equal(underlineCount, 4);
+    assert.match(slideXml, /__________________/);
+  });
+}
+
+async function testBiologyPlainTextChemicalFormulaUsesSubscriptRuns() {
+  await withTempDir("biology-plain-formula", async (dir) => {
+    const outputPath = path.join(dir, "biology-plain-formula.pptx");
+    const parseResult = {
+      sourceType: "docx" as const,
+      fileName: "biology-plain-formula.docx",
+      title: "Biology Plain Formula",
+      pages: [{ pageNumber: 1, title: "Biology Plain Formula", blockIds: ["bio-formula"] }],
+      blocks: [
+        {
+          id: "bio-formula",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "将动物细胞置于含有95%空气和5%CO2的混合气体的CO2培养箱中进行培养。",
+          rawHtml: "<p>将动物细胞置于含有95%空气和5%CO2的混合气体的CO2培养箱中进行培养。</p>",
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          visibility: "student" as const,
+          groupHint: "general" as const
+        }
+      ],
+      assets: [],
+      warnings: []
+    };
+
+    await exportLayoutPlanToPptx({
+      parseResult,
+      layoutPlan: {
+        subject: "biology",
+        designProfile: "classroom",
+        paginationSource: "deterministic",
+        aiPaginationAccepted: false,
+        slides: [
+          {
+            slideId: "slide-1",
+            order: 1,
+            sourcePage: 1,
+            title: "",
+            templateId: "stackedReadingOrderCompact",
+            designProfile: "classroom",
+            placements: [{ blockId: "bio-formula", regionId: "stack_1", frame: { x: 0.1, y: 0.2, w: 0.72, h: 0.16 } }],
+            sourceSequence: ["bio-formula"],
+            placementSequence: ["bio-formula"],
+            preserveReadingOrderApplied: true,
+            mergeAttempted: false,
+            mergeSucceeded: true,
+            semanticRoles: ["bodyText" as const],
+            bodyFontPt: 18,
+            visualScale: 1,
+            fontConsistencyPreserved: true,
+            teacherNoteIds: [],
+            warnings: [],
+            overflowHandled: false,
+            fallbackUsed: false
+          }
+        ],
+        typography: { bodyFontPt: 18, titleFontPt: 28, tableFontPt: 14, captionFontPt: 11 },
+        mergeStats: { attempted: 0, succeeded: 0, splitDueToFontFloor: 0, splitDueToVisualMinSize: 0, splitDueToTrueOverflow: 0 },
+        warnings: [],
+        overflowHandled: false,
+        fallbackUsed: false
+      },
+      outputPath
+    });
+
+    const zip = await JSZip.loadAsync(await readFile(outputPath));
+    const slideXml = (await zip.file("ppt/slides/slide1.xml")?.async("string")) ?? "";
+    assert.match(slideXml, /baseline="-\d+"/);
+  });
+}
+
+async function testBiologySuspiciousUnderlinedFormulaSentenceStillUsesSubscriptRuns() {
+  await withTempDir("biology-underlined-formula", async (dir) => {
+    const outputPath = path.join(dir, "biology-underlined-formula.pptx");
+    const parseResult = {
+      sourceType: "docx" as const,
+      fileName: "biology-underlined-formula.docx",
+      title: "Biology Underlined Formula",
+      pages: [{ pageNumber: 1, title: "Biology Underlined Formula", blockIds: ["bio-formula-underline"] }],
+      blocks: [
+        {
+          id: "bio-formula-underline",
+          sourcePage: 1,
+          order: 1,
+          blockKind: "paragraph" as const,
+          editableLevel: "text" as const,
+          canSplit: false,
+          rawText: "将动物细胞置于含有95%空气和5%CO2的混合气体的CO2培养箱中进行培养。",
+          rawHtml: "<p>将动物细胞置于含有95%空气和5%CO2的混合气体的CO2培养箱中进行培养。</p>",
+          headingStrength: "none" as const,
+          headingLevel: 0,
+          pageBreakPolicy: "auto" as const,
+          sectionBoundary: false,
+          semanticRole: "bodyText" as const,
+          topicStart: false,
+          taskLevel: 0,
+          visualWeight: "none" as const,
+          visibility: "student" as const,
+          groupHint: "general" as const,
+          inlineSegments: [
+            { kind: "text" as const, text: "将动物细胞置于含有", underline: true },
+            { kind: "text" as const, text: "95%空气", underline: true },
+            { kind: "text" as const, text: "和", underline: true },
+            { kind: "text" as const, text: "5%CO2", underline: true },
+            { kind: "text" as const, text: "的混合气体的", underline: true },
+            { kind: "text" as const, text: "CO2培养箱", underline: true },
+            { kind: "text" as const, text: "中进行培养。", underline: true }
+          ]
+        }
+      ],
+      assets: [],
+      warnings: []
+    };
+
+    await exportLayoutPlanToPptx({
+      parseResult,
+      layoutPlan: {
+        subject: "biology",
+        designProfile: "classroom",
+        paginationSource: "deterministic",
+        aiPaginationAccepted: false,
+        slides: [
+          {
+            slideId: "slide-1",
+            order: 1,
+            sourcePage: 1,
+            title: "",
+            templateId: "stackedReadingOrderCompact",
+            designProfile: "classroom",
+            placements: [{ blockId: "bio-formula-underline", regionId: "stack_1", frame: { x: 0.1, y: 0.2, w: 0.72, h: 0.16 } }],
+            sourceSequence: ["bio-formula-underline"],
+            placementSequence: ["bio-formula-underline"],
+            preserveReadingOrderApplied: true,
+            mergeAttempted: false,
+            mergeSucceeded: true,
+            semanticRoles: ["bodyText" as const],
+            bodyFontPt: 18,
+            visualScale: 1,
+            fontConsistencyPreserved: true,
+            teacherNoteIds: [],
+            warnings: [],
+            overflowHandled: false,
+            fallbackUsed: false
+          }
+        ],
+        typography: { bodyFontPt: 18, titleFontPt: 28, tableFontPt: 14, captionFontPt: 11 },
+        mergeStats: { attempted: 0, succeeded: 0, splitDueToFontFloor: 0, splitDueToVisualMinSize: 0, splitDueToTrueOverflow: 0 },
+        warnings: [],
+        overflowHandled: false,
+        fallbackUsed: false
+      },
+      outputPath
+    });
+
+    const zip = await JSZip.loadAsync(await readFile(outputPath));
+    const slideXml = (await zip.file("ppt/slides/slide1.xml")?.async("string")) ?? "";
+    assert.match(slideXml, /baseline="-\d+"/);
+  });
+}
+
+function testBiologyQuestionUnitDoesNotPullParagraphPrefixWhenStemCanMoveAlone() {
+  const parseResult = biologyQuestionRepairParseResult();
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["stage-1", "task-1", "stem-1"], parseResult),
+    makeLayoutSlide(2, ["opt-a", "opt-b", "opt-c", "opt-d"], parseResult)
+  ];
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, parseResult as any, typography, "classroom");
+  assert.deepEqual(repaired[0].placementSequence, ["stage-1", "task-1"]);
+  assert.deepEqual(repaired[1].placementSequence.slice(0, 5), ["stem-1", "opt-a", "opt-b", "opt-c", "opt-d"]);
+}
+
+function testBiologyQuestionUnitKeepsStemVisualAndOptionsTogetherWhenNewSlideFits() {
+  const parseResult = biologyQuestionRepairParseResult();
+  parseResult.blocks.splice(
+    3,
+    0,
+    {
+      id: "img-1",
+      sourcePage: 1,
+      order: 4,
+      blockKind: "image" as const,
+      editableLevel: "bitmap" as const,
+      canSplit: false,
+      rawText: "",
+      visibility: "student" as const,
+      groupHint: "visual" as const,
+      headingStrength: "none" as const,
+      headingLevel: 0,
+      pageBreakPolicy: "auto" as const,
+      sectionBoundary: false,
+      semanticRole: "visual" as const,
+      topicStart: false,
+      taskLevel: 0,
+      visualWeight: "medium" as const,
+      assetId: "asset-1"
+    } as any
+  );
+  for (const block of parseResult.blocks) {
+    if (["opt-a", "opt-b", "opt-c", "opt-d", "ans-1", "next-stem", "next-a", "next-b", "next-c", "next-d"].includes(block.id)) {
+      block.order += 1;
+    }
+  }
+  parseResult.pages[0].blockIds.splice(3, 0, "img-1");
+  (parseResult.assets as any[]).push({ id: "asset-1", kind: "image", sourcePage: 1, mimeType: "image/png", title: "" });
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["stage-1", "task-1", "stem-1"], parseResult),
+    makeLayoutSlide(2, ["img-1", "opt-a", "opt-b", "opt-c", "opt-d"], parseResult)
+  ];
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, parseResult as any, typography, "classroom");
+  assert.deepEqual(repaired[1].placementSequence.slice(0, 6), ["stem-1", "img-1", "opt-a", "opt-b", "opt-c", "opt-d"]);
+}
+
+function testBiologyQuestionUnitDoesNotForceMoveWhenWholeQuestionStillWouldNotFit() {
+  const parseResult = biologyQuestionRepairParseResult();
+  const veryLongOptions = parseResult.blocks.map((block: any) =>
+    ["opt-a", "opt-b", "opt-c", "opt-d"].includes(block.id)
+      ? { ...block, rawText: `${block.rawText}${" 很长内容".repeat(120)}` }
+      : block
+  );
+  const longParseResult = { ...parseResult, blocks: veryLongOptions };
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["stage-1", "task-1", "stem-1"], longParseResult),
+    makeLayoutSlide(2, ["opt-a", "opt-b"], longParseResult),
+    makeLayoutSlide(3, ["opt-c", "opt-d", "ans-1"], longParseResult)
+  ];
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, longParseResult as any, typography, "classroom");
+  assert.deepEqual(repaired[0].placementSequence, ["stage-1", "task-1", "stem-1"]);
+  assert.deepEqual(repaired[1].placementSequence, ["opt-a", "opt-b"]);
+  assert.deepEqual(repaired[2].placementSequence, ["opt-c", "opt-d", "ans-1"]);
+}
+
+function testBiologyQuestionUnitRemovesTrailingDuplicateOptionSlideAfterThreeSlideRepair() {
+  const parseResult = biologyQuestionRepairParseResult();
+  parseResult.blocks.splice(
+    3,
+    0,
+    {
+      id: "img-1",
+      sourcePage: 1,
+      order: 4,
+      blockKind: "image" as const,
+      editableLevel: "bitmap" as const,
+      canSplit: false,
+      rawText: "",
+      visibility: "student" as const,
+      groupHint: "visual" as const,
+      headingStrength: "none" as const,
+      headingLevel: 0,
+      pageBreakPolicy: "auto" as const,
+      sectionBoundary: false,
+      semanticRole: "visual" as const,
+      topicStart: false,
+      taskLevel: 0,
+      visualWeight: "medium" as const,
+      assetId: "asset-1"
+    } as any
+  );
+  for (const block of parseResult.blocks) {
+    if (["opt-a", "opt-b", "opt-c", "opt-d", "ans-1", "next-stem", "next-a", "next-b", "next-c", "next-d"].includes(block.id)) {
+      block.order += 1;
+    }
+  }
+  parseResult.pages[0].blockIds.splice(3, 0, "img-1");
+  (parseResult.assets as any[]).push({ id: "asset-1", kind: "image", sourcePage: 1, mimeType: "image/png", title: "" });
+
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["stage-1", "task-1"], parseResult),
+    makeLayoutSlide(2, ["stem-1"], parseResult),
+    makeLayoutSlide(3, ["img-1", "opt-a", "opt-b", "opt-c", "opt-d"], parseResult),
+    makeLayoutSlide(4, ["opt-b", "opt-c", "opt-d"], parseResult)
+  ];
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, parseResult as any, typography, "classroom");
+  assert.equal(repaired.length, 3);
+  assert.deepEqual(repaired[1].placementSequence.slice(0, 6), ["stem-1", "img-1", "opt-a", "opt-b", "opt-c", "opt-d"]);
+  const duplicateOptionIds = repaired.flatMap((slide: any) => slide.placementSequence).filter((id: string) => ["opt-b", "opt-c", "opt-d"].includes(id));
+  assert.equal(duplicateOptionIds.length, 3);
+}
+
+function testBiologyQuestionTailMergesAnalysisAndAnswerWhenTheyFit() {
+  const parseResult = biologyQuestionRepairParseResult();
+  const typography = { bodyFontPt: 24, titleFontPt: 30, tableFontPt: 21, captionFontPt: 18 };
+  const slides = [
+    makeLayoutSlide(1, ["u-stem"], {
+      blocks: [
+        {
+          id: "u-stem",
+          order: 1,
+          blockKind: "paragraph",
+          rawText: "[典例] 下列关于动物细胞培养的叙述，错误的是( )",
+          semanticRole: "bodyText"
+        }
+      ]
+    } as any),
+    makeLayoutSlide(2, ["u-analysis"], {
+      blocks: [
+        {
+          id: "u-analysis",
+          order: 2,
+          blockKind: "paragraph",
+          rawText: "[解析] 取小鼠的皮肤组织应在无菌条件下进行，A正确；B正确；C正确；D错误。",
+          semanticRole: "bodyText"
+        }
+      ]
+    } as any),
+    makeLayoutSlide(3, ["u-answer"], {
+      blocks: [
+        {
+          id: "u-answer",
+          order: 3,
+          blockKind: "paragraph",
+          rawText: "[答案] D",
+          semanticRole: "bodyText"
+        }
+      ]
+    } as any)
+  ];
+
+  const mergedParseResult = {
+    ...parseResult,
+    blocks: [
+      ...parseResult.blocks.filter((block: any) => !["stage-1", "task-1", "stem-1", "opt-a", "opt-b", "opt-c", "opt-d", "ans-1", "next-stem", "next-a", "next-b", "next-c", "next-d"].includes(block.id)),
+      {
+        id: "u-stem",
+        sourcePage: 1,
+        order: 1,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[典例] 下列关于动物细胞培养的叙述，错误的是( )",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      {
+        id: "u-analysis",
+        sourcePage: 1,
+        order: 2,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[解析] 取小鼠的皮肤组织应在无菌条件下进行，A正确；B正确；C正确；D错误。",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      },
+      {
+        id: "u-answer",
+        sourcePage: 1,
+        order: 3,
+        blockKind: "paragraph" as const,
+        editableLevel: "text" as const,
+        canSplit: true,
+        rawText: "[答案] D",
+        visibility: "student" as const,
+        groupHint: "check" as const,
+        headingStrength: "none" as const,
+        headingLevel: 0,
+        pageBreakPolicy: "auto" as const,
+        sectionBoundary: false,
+        semanticRole: "bodyText" as const,
+        topicStart: false,
+        taskLevel: 0,
+        visualWeight: "none" as const
+      }
+    ]
+  };
+
+  const repaired = __planTestUtils.repairBiologyQuestionUnitIntegrityLayoutSlides(slides as any, mergedParseResult as any, typography, "classroom");
+  assert.equal(repaired.length, 2);
+  assert.deepEqual(repaired[1].placementSequence, ["u-analysis", "u-answer"]);
+}
+
 async function testPptExportKeepsImageAspectRatio() {
   await withTempDir("image-aspect-export", async (dir) => {
     const imagePath = path.join(dir, "wide.svg");
@@ -3931,6 +6851,35 @@ function testContentFrameGrowsForLongerBodyText() {
   assert.ok(longFrame.h <= placementFrame.h);
 }
 
+function testContentFrameGrowsForMixedEnglishChineseText() {
+  const placementFrame = __testUtils.scaleFrame({ x: 0.07, y: 0.2, w: 0.86, h: 0.5 });
+  const shorterChineseFrame = __testUtils.computeTextContentFrame("句子成分与结构：", placementFrame, {
+    isTitle: false,
+    isSubTitle: false,
+    designProfile: "classroom",
+    fontSize: 24,
+    margin: 0.05,
+    chemistryMode: false,
+    regionId: "stack_3"
+  });
+  const mixedFrame = __testUtils.computeTextContentFrame(
+    "That's what Roots & Shoots is all about: the value and importance of each individual. Jane Goodall believes that the most important thing is that: 每个个体都很重要，每个个体都能发挥作用。",
+    placementFrame,
+    {
+      isTitle: false,
+      isSubTitle: false,
+      designProfile: "classroom",
+      fontSize: 24,
+      margin: 0.05,
+      chemistryMode: false,
+      regionId: "stack_3"
+    }
+  );
+  assert.ok(mixedFrame.h > shorterChineseFrame.h);
+  assert.ok(mixedFrame.h > 1.2);
+  assert.ok(mixedFrame.h <= placementFrame.h);
+}
+
 function testCardFrameTracksShrunkenContentFrame() {
   const placementFrame = __testUtils.scaleFrame({ x: 0.55, y: 0.24, w: 0.36, h: 0.16 });
   const contentFrame = __testUtils.computeTextContentFrame("浠诲姟", placementFrame, {
@@ -4004,6 +6953,34 @@ function testChemistryContentFrameKeepsMoreUsableWidth() {
   assert.ok(chemistryFrame.w > regularFrame.w);
 }
 
+function testChemistrySafeAreaMovesTitleContentLower() {
+  const titleFrame = __testUtils.applyChemistryExportContentSafeArea(
+    { x: 0.12, y: 0.84, w: 8.1, h: 0.44 },
+    { chemistryMode: true, templateId: "titleThenBodyCompact", isTitle: true }
+  );
+  const bodyFrame = __testUtils.applyChemistryExportContentSafeArea(
+    { x: 0.12, y: 0.98, w: 8.1, h: 0.44 },
+    { chemistryMode: true, templateId: "titleThenBodyCompact", isTitle: false }
+  );
+  assert.ok(titleFrame.y >= 0.98);
+  assert.ok(bodyFrame.y >= 1.08);
+}
+
+function testChemistrySafeAreaCanShiftWholeSlideContentTogether() {
+  const shift = __testUtils.computeChemistryExportVerticalShift(
+    [
+      { blockId: "title-1", regionId: "objective_title", frame: { x: 0.08, y: 0.1, w: 0.78, h: 0.11 } },
+      { blockId: "body-1", regionId: "objective_row_1", frame: { x: 0.12, y: 0.24, w: 0.78, h: 0.12 } }
+    ] as any,
+    new Map([
+      ["title-1", { blockKind: "title" }],
+      ["body-1", { blockKind: "paragraph" }]
+    ]) as any,
+    { chemistryMode: true, templateId: "objectiveCards" }
+  );
+  assert.ok(shift > 0.8);
+}
+
 function testInlineFormulaLineWrapKeepsSentenceTogetherWhenItFits() {
   const lines = __testUtils.lineWrapInlineSegments(
     [
@@ -4056,7 +7033,20 @@ async function testChemistryUsesAlibabaPuHuiTiFont() {
   assert.equal(chineseFont, "Microsoft YaHei");
 }
 
+async function testBiologyUsesChemistryExportFont() {
+  const biologyFont = await __testUtils.resolveUnifiedFontFace("biology");
+  assert.equal(biologyFont, "Microsoft YaHei");
+}
+
 async function main() {
+  testChemistrySubjectUsesChemistryProfiles();
+  testBiologySubjectUsesBiologyProfiles();
+  testHumanitiesNormalizePromotesStageAndTeacherNotes();
+  await testHumanitiesBuildLayoutPlanKeepsTeacherNotesOutOfBody();
+  await testHumanitiesTeacherNotesStayWithinTheirOwnStage();
+  await testHumanitiesImageStaysWithPromptWhenSlideCanFit();
+  testMathTeachingStageTitleRecognizesFlexibleStageLabels();
+  testMathNumberedTaskLineIsNotStageTitle();
   await testHtmlParseAndLayout();
   testChemistryReactionParserSupportsConditions();
   testChemistryReactionParserSupportsReversibleArrowAndCatalystFormula();
@@ -4079,16 +7069,33 @@ async function main() {
   await testPptExportKeepsInlineImageNearText();
   testContentFrameShrinksForShortBodyText();
   testContentFrameGrowsForLongerBodyText();
+  testContentFrameGrowsForMixedEnglishChineseText();
   testCardFrameTracksShrunkenContentFrame();
   testChemistryReactionHeightIncludesConditionBand();
   testChemistryContentFrameShrinksForSingleLineFormula();
   testChemistryContentFrameKeepsMoreUsableWidth();
+  testChemistrySafeAreaCanShiftWholeSlideContentTogether();
   testInlineFormulaLineWrapKeepsSentenceTogetherWhenItFits();
   testInlineImageWidthAndHeightStayReadable();
   testInlineMixedContentFrameAllowsSingleLineWhenItFits();
   await testChemistryUsesAlibabaPuHuiTiFont();
+  await testBiologyUsesChemistryExportFont();
   testAiBoundariesArePreservedWhenAiPlanIsAccepted();
   testAiAcceptedPlanDoesNotMergeTitleOnlySlideAway();
+  testMathBracketedFrontMatterTitlesStayInSlides();
+  testChemistryAcceptedTitleShellMergesWithFollowingContent();
+  testChemistryAcceptedStageShellMergesWithFollowingTaskContent();
+  testChemistryStageShellMergesRepeatedlyUntilContent();
+  testBiologyStageTitleOnlyAbsorbsSameStageCue();
+  testBiologyClosingThinkPromptDoesNotAbsorbNextStageTitle();
+  testBiologyDiscussStageTitleStartsOwnSlide();
+  testBiologyBodyParagraphDiscussWordsDoNotCreateBoundary();
+  testBiologyTrueStageTitlesAreHardBoundaries();
+  testBiologyDiscussStageIsNotMergedByChemistryLikeCompaction();
+  testBiologyDiscussStageNonLeadingTitleStillBlocksCompaction();
+  testBiologyDiscussStageIsNotMergedByChemistryShellPlannedSlideRepair();
+  testChemistryTitleShellAbsorbsContentPrefixWhenNextSlideIsTooLarge();
+  await testChemistryStageTitleStaysWithOwnBodyInLayoutPlan();
   testAiAcceptedSparseTitleShellPullsFollowingBody();
   testAiAcceptedPromptTitleStillKeepsOwnBody();
   testAiAcceptedWeakEnumeratedTitleStillKeepsOwnBody();
@@ -4104,6 +7111,17 @@ async function main() {
   await testTeacherNotesDoNotRequireBodyPlacement();
   await testDocxEnumeratedSubtitlesStayStructured();
   await testLongNumberedInstructionLinesParseAsBody();
+  await testMathCircledStepLinesStayBodyInsteadOfTitle();
+  await testMathCircledInstructionVerbsStayBody();
+  await testMathStageTitlesArePromotedDuringLayoutPlanning();
+  await testMathNumberedTaskTitleDoesNotPromoteToStageTitle();
+  await testMathStageTitleDoesNotForceCoverFromAiSectionTemplate();
+  await testEnglishExerciseLinesStayBodyInsteadOfTitle();
+  testBiologyQuestionUnitMovesWholeQuestionToNextSlide();
+  testBiologyQuestionUnitDoesNotPullParagraphPrefixWhenStemCanMoveAlone();
+  testBiologyQuestionUnitKeepsStemVisualAndOptionsTogetherWhenNewSlideFits();
+  testBiologyQuestionUnitDoesNotForceMoveWhenWholeQuestionStillWouldNotFit();
+  testBiologyQuestionTailMergesAnalysisAndAnswerWhenTheyFit();
   await testDocxWordNumberingStageHeadingIsRecovered();
   await testTeacherPromptsStayOutOfBody();
   await testTextOverflowSplit();
@@ -4129,12 +7147,26 @@ async function main() {
   await testPaginationMetadataIsExposed();
   await testAiAcceptedPaginationDoesNotGetResplitDeterministically();
   await testRebalancePullsShortTrailingContentForward();
+  await testEnglishLongMixedExplanationAvoidsCompactLayout();
+  await testEnglishShellAbsorptionDoesNotStealBodyInstructions();
+  await testEnglishPracticeCueLinesStayBodyInsteadOfPromptTitles();
+  await testEnglishAdditionalCueLinesStayBodyInsteadOfPromptTitles();
+  await testEnglishNumberedVocabularyEntriesStayBodyInsteadOfTopicTitles();
+  await testEnglishVocabularyListDoesNotSplitOnMisclassifiedEntries();
+  await testEnglishThoughtIntroKeepsFourStepsOnSameSlideWhenTheyFit();
+  await testEnglishTitleShellPullsBodyBackIntoSameSlide();
+  await testEnglishTailFragmentGetsRecoveredOrBalanced();
+  await testEnglishLongSentenceAnalysisDoesNotRecompactIntoSingleSlide();
   testObjectivePlacementsUseVerticalRows();
   testCompactChineseStudyGroupUsesInlinePairing();
   await testEvaluationHeadingsHaveDifferentLevels();
   await testShortEvaluationTasksCanShareSlide();
   await testLongEvaluationTaskSplitsByCapacity();
   await testPptExportKeepsImageAspectRatio();
+  await testPptExportPreservesUnderlinedInlineTextRuns();
+  await testBiologyExportDropsSuspiciousFullSentenceUnderlineButKeepsBlank();
+  await testBiologyPlainTextChemicalFormulaUsesSubscriptRuns();
+  await testBiologySuspiciousUnderlinedFormulaSentenceStillUsesSubscriptRuns();
   console.log("All tests passed.");
 }
 

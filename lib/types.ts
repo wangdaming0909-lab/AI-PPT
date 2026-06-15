@@ -62,6 +62,8 @@ export const templateIdSchema = z.enum([
 ]);
 
 export const designProfileSchema = z.enum(["faithful", "classroom"]);
+export const englishLessonTypeSchema = z.enum(["vocabulary", "extensive_reading", "intensive_reading"]);
+export const aiProviderSchema = z.enum(["qwen", "gpt", "gemini", "volcengine", "kimi"]);
 export const subjectSchema = z.enum([
   "chinese",
   "math",
@@ -122,7 +124,9 @@ export const inlineImageSegmentSchema = z.object({
 
 export const inlineTextSegmentSchema = z.object({
   kind: z.literal("text"),
-  text: z.string().default("")
+  text: z.string().default(""),
+  underline: z.boolean().optional(),
+  blankLine: z.boolean().optional()
 });
 
 export const inlineSegmentSchema = z.union([inlineTextSegmentSchema, inlineFormulaSegmentSchema, inlineImageSegmentSchema]);
@@ -186,19 +190,25 @@ export const generationLogEntrySchema = z.object({
 export const generateRequestSchema = z.object({
   fileId: z.string().min(1),
   subject: subjectSchema.default("chemistry"),
+  englishLessonType: englishLessonTypeSchema.optional(),
   layoutModel: z.string().default("qwen-plus"),
   layoutMode: z.enum(["layout_only"]).default("layout_only"),
   designProfile: designProfileSchema.default("classroom"),
   preserveMode: z.enum(["strict"]).default("strict"),
   preserveReadingOrder: z.boolean().default(true),
   enforceGlobalBodyFont: z.boolean().default(true),
-  bodyFontPt: z.number().min(10).max(18).default(12),
+  bodyFontPt: z.number().min(10).max(24).default(12),
   mergePreference: z.enum(["balanced_visual_scaling"]).default("balanced_visual_scaling"),
   outputEditability: z.enum(["text_and_simple_table"]).default("text_and_simple_table"),
   providerCredentials: z
     .object({
+      provider: aiProviderSchema.optional(),
+      baseUrl: z.string().trim().url().optional(),
+      apiKey: z.string().trim().min(1).optional(),
       dashscopeApiKey: z.string().trim().min(1).optional(),
-      kimiApiKey: z.string().trim().min(1).optional()
+      kimiApiKey: z.string().trim().min(1).optional(),
+      openaiApiKey: z.string().trim().min(1).optional(),
+      volcengineApiKey: z.string().trim().min(1).optional()
     })
     .optional()
 });
@@ -206,6 +216,7 @@ export const generateRequestSchema = z.object({
 export const placementSchema = z.object({
   blockId: z.string(),
   regionId: z.string(),
+  renderAsBody: z.boolean().optional(),
   frame: frameSchema
 });
 
@@ -254,7 +265,7 @@ export const layoutSlideSchema = z.object({
   splitReason: z.string().optional(),
   mergeReason: z.string().optional(),
   semanticRoles: z.array(semanticRoleSchema).default([]),
-  bodyFontPt: z.number().min(10).max(18).default(12),
+  bodyFontPt: z.number().min(10).max(24).default(12),
   visualScale: z.number().positive().default(1),
   fontConsistencyPreserved: z.boolean().default(true),
   teacherNoteIds: z.array(z.string()).default([]),
@@ -266,12 +277,13 @@ export const layoutSlideSchema = z.object({
 export const layoutPlanSchema = z.object({
   slides: z.array(layoutSlideSchema).default([]),
   subject: subjectSchema.default("chemistry"),
+  englishLessonType: englishLessonTypeSchema.optional(),
   designProfile: designProfileSchema.default("classroom"),
   paginationSource: z.enum(["ai", "deterministic"]).default("deterministic"),
   aiPaginationAccepted: z.boolean().default(false),
   aiPaginationFallbackReason: z.string().optional(),
   typography: z.object({
-    bodyFontPt: z.number().min(10).max(18).default(12),
+    bodyFontPt: z.number().min(10).max(24).default(12),
     titleFontPt: z.number().min(14).max(32).default(22),
     tableFontPt: z.number().min(10).max(18).default(12),
     captionFontPt: z.number().min(9).max(16).default(11)
@@ -384,6 +396,7 @@ export type ParsedPage = z.infer<typeof parsedPageSchema>;
 export type DocumentParseResult = z.infer<typeof documentParseResultSchema>;
 export type GenerationLogEntry = z.infer<typeof generationLogEntrySchema>;
 export type GenerateRequest = z.infer<typeof generateRequestSchema>;
+export type EnglishLessonType = z.infer<typeof englishLessonTypeSchema>;
 export type Placement = z.infer<typeof placementSchema>;
 export type AiPlannedSlide = z.infer<typeof aiPlannedSlideSchema>;
 export type AiPagePlan = z.infer<typeof aiPagePlanSchema>;

@@ -35,7 +35,20 @@ type SemanticChunk = {
   textPreview: string;
 };
 
-type PagePlannerProfile = "default" | "math";
+type PagePlannerProfile = "default" | "chemistry" | "math" | "chinese" | "english";
+
+function englishLessonTypeLabel(lessonType?: GenerateRequest["englishLessonType"]) {
+  switch (lessonType) {
+    case "vocabulary":
+      return "vocabulary";
+    case "extensive_reading":
+      return "extensive_reading";
+    case "intensive_reading":
+      return "intensive_reading";
+    default:
+      return "general";
+  }
+}
 
 const compactTemplateCandidates: TemplateId[] = [
   "titleThenBodyCompact",
@@ -51,7 +64,7 @@ const compactTemplateCandidates: TemplateId[] = [
   "summaryBoard"
 ];
 
-type ProviderName = "qwen" | "kimi" | "mock";
+type ProviderName = "qwen" | "gpt" | "gemini" | "volcengine" | "kimi" | "mock";
 
 type ProviderConfig = {
   provider: ProviderName;
@@ -72,18 +85,78 @@ function resolveProviderConfig(model: string, providerCredentials?: GenerateRequ
     return { provider: "mock" };
   }
 
+  const requestedProvider = providerCredentials?.provider;
+  const requestedBaseUrl = normalizeEnvValue(providerCredentials?.baseUrl);
+  const requestedApiKey = normalizeEnvValue(providerCredentials?.apiKey);
+
+  if (requestedProvider === "gpt") {
+    return {
+      provider: "gpt",
+      baseURL: requestedBaseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.openaiApiKey) ?? normalizeEnvValue(process.env.OPENAI_API_KEY)
+    };
+  }
+
+  if (requestedProvider === "gemini") {
+    return {
+      provider: "gemini",
+      baseURL: requestedBaseUrl ?? process.env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: requestedApiKey ?? normalizeEnvValue(process.env.GEMINI_API_KEY)
+    };
+  }
+
+  if (requestedProvider === "volcengine") {
+    return {
+      provider: "volcengine",
+      baseURL: requestedBaseUrl ?? process.env.VOLCENGINE_BASE_URL ?? "https://api.vectorengine.cn/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.volcengineApiKey) ?? normalizeEnvValue(process.env.VOLCENGINE_API_KEY)
+    };
+  }
+
+  if (requestedProvider === "qwen") {
+    return {
+      provider: "qwen",
+      baseURL: requestedBaseUrl ?? process.env.QWEN_BASE_URL ?? "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.dashscopeApiKey) ?? normalizeEnvValue(process.env.DASHSCOPE_API_KEY)
+    };
+  }
+
   if (/^(qwen|qvq)/i.test(model)) {
     return {
       provider: "qwen",
-      baseURL: process.env.QWEN_BASE_URL ?? "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      apiKey: normalizeEnvValue(providerCredentials?.dashscopeApiKey) ?? normalizeEnvValue(process.env.DASHSCOPE_API_KEY)
+      baseURL: requestedBaseUrl ?? process.env.QWEN_BASE_URL ?? "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.dashscopeApiKey) ?? normalizeEnvValue(process.env.DASHSCOPE_API_KEY)
+    };
+  }
+
+  if (/^gpt/i.test(model)) {
+    return {
+      provider: "gpt",
+      baseURL: requestedBaseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.openaiApiKey) ?? normalizeEnvValue(process.env.OPENAI_API_KEY)
+    };
+  }
+
+  if (/^gemini/i.test(model)) {
+    return {
+      provider: "gemini",
+      baseURL: requestedBaseUrl ?? process.env.GEMINI_BASE_URL ?? "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: requestedApiKey ?? normalizeEnvValue(process.env.GEMINI_API_KEY)
+    };
+  }
+
+  if (/^(doubao|seed)/i.test(model)) {
+    return {
+      provider: "volcengine",
+      baseURL: requestedBaseUrl ?? process.env.VOLCENGINE_BASE_URL ?? "https://api.vectorengine.cn/v1",
+      apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.volcengineApiKey) ?? normalizeEnvValue(process.env.VOLCENGINE_API_KEY)
     };
   }
 
   return {
     provider: "kimi",
-    baseURL: process.env.KIMI_BASE_URL ?? "https://api.moonshot.cn/v1",
-    apiKey: normalizeEnvValue(providerCredentials?.kimiApiKey) ?? normalizeEnvValue(process.env.KIMI_API_KEY)
+    baseURL: requestedBaseUrl ?? process.env.KIMI_BASE_URL ?? "https://api.moonshot.cn/v1",
+    apiKey: requestedApiKey ?? normalizeEnvValue(providerCredentials?.kimiApiKey) ?? normalizeEnvValue(process.env.KIMI_API_KEY)
   };
 }
 
@@ -409,20 +482,48 @@ function isMathTinyOperationalNote(block: SourceBlock) {
 
 function estimatePlannerHeightUnitsForProfile(block: SourceBlock, profile: PagePlannerProfile) {
   const base = estimatePlannerHeightUnits(block);
-  if (profile !== "math" || block.visibility !== "student") {
+  if ((profile !== "math" && profile !== "chinese") || block.visibility !== "student") {
     return base;
   }
   let multiplier = 1;
-  if (isMathFormulaLikeBlock(block)) {
-    multiplier += 0.35;
-  }
-  if (isMathFormulaHeading(block)) {
-    multiplier += 0.18;
-  }
-  if (isMathProblemLikeBlock(block)) {
-    multiplier += 0.18;
+  if (profile === "math") {
+    if (isMathFormulaLikeBlock(block)) {
+      multiplier += 0.35;
+    }
+    if (isMathFormulaHeading(block)) {
+      multiplier += 0.18;
+    }
+    if (isMathProblemLikeBlock(block)) {
+      multiplier += 0.18;
+    }
+  } else {
+    const text = normalizePlannerText(block.rawText);
+    if (/^(?:[一二三四五六七八九十]+[、.．])?(?:导|思|议|展|评|检|用)(?:环节设计)?/.test(text)) {
+      multiplier += 0.22;
+    }
+    if (/^(?:答案|解析|赏析|品析|归纳|总结|提示|说明|参考答案|答：|解析：)/.test(text)) {
+      multiplier += 0.14;
+    }
+    if (/^(?:[一二三四五六七八九十]+[、.．]|\d+[.．、]|[A-D][.．、]|[（(]\d+[)）])/.test(text)) {
+      multiplier += 0.16;
+    }
   }
   return Math.min(78, Math.ceil(base * multiplier));
+}
+
+function isEnglishVocabularyInlineCueForPlanner(block: SourceBlock) {
+  if (normalizePlannerText(block.rawText).length === 0 || block.visibility !== "student" || block.editableLevel !== "text") {
+    return false;
+  }
+  const text = normalizePlannerText(block.rawText);
+  if (text.length > 140) {
+    return false;
+  }
+  return (
+    /^(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d{1,2}[.．、])/.test(text) ||
+    /(?:答案|解析|翻译|句意|填空|选择|匹配|改写|用所给词|根据句意|_{2,})/.test(text) ||
+    /^[A-Za-z][A-Za-z' -]{1,42}$/.test(text)
+  );
 }
 
 function estimatePlannerLines(block: SourceBlock) {
@@ -581,6 +682,34 @@ function shouldStartNewChunk(current: SourceBlock[], next: SourceBlock, profile:
     if (isMathTinyOperationalNote(previous) && !isMathTeachingStageTitle(next)) {
       return false;
     }
+  } else if (profile === "chinese") {
+    const nextText = normalizePlannerText(next.rawText);
+    if (next.blockKind === "title" && (next.semanticRole === "stageTitle" || next.semanticRole === "summaryTitle")) {
+      return true;
+    }
+    if (
+      next.blockKind === "title" &&
+      (next.semanticRole === "promptTitle" || next.semanticRole === "topicTitle" || next.semanticRole === "taskTitle")
+    ) {
+      return current.some((block) => block.blockKind !== "title");
+    }
+    if (/^(?:答案|解析|赏析|品析|归纳|总结|提示|说明|参考答案|答：|解析：)/.test(nextText) && current.some((block) => normalizePlannerText(block.rawText).length > 0)) {
+      return true;
+    }
+    if (/^(?:导|思|议|展|评|检|用)(?:环节设计)?/.test(nextText) && current.some((block) => block.blockKind !== "title")) {
+      return true;
+    }
+  } else if (profile === "english") {
+    if (isEnglishVocabularyInlineCueForPlanner(next)) {
+      return false;
+    }
+    if (isEnglishVocabularyInlineCueForPlanner(previous) && next.visibility === "student" && next.editableLevel === "text") {
+      return false;
+    }
+    const nextText = normalizePlannerText(next.rawText);
+    if (/^(?:[一二三四五六七八九十]+[、.．:：]?)?[“"']?[导思议展评检用][”"']?(?:环节|环节设计)|^(?:lead[- ]?in|warm[- ]?up|pre[- ]?reading|while[- ]?reading|post[- ]?reading|practice|summary|homework)$/i.test(nextText)) {
+      return current.some((block) => !isEnglishVocabularyInlineCueForPlanner(block));
+    }
   }
 
   if (isHardSlideBoundary(next, outlineProfile)) {
@@ -665,18 +794,41 @@ export function buildSemanticChunks(parseResult: DocumentParseResult, profile: P
 export function collectPagePlannerPayload(
   parseResult: DocumentParseResult,
   subject: GenerateRequest["subject"] = "chemistry",
-  outlineProfile?: DocumentOutlineProfile
+  outlineProfile?: DocumentOutlineProfile,
+  englishLessonType?: GenerateRequest["englishLessonType"]
 ) {
   const orderedStudentBlocks = parseResult.blocks.filter((block) => block.visibility === "student").sort((left, right) => left.order - right.order);
   const orderedTeacherNotes = parseResult.blocks.filter((block) => block.visibility === "teacherNote").sort((left, right) => left.order - right.order);
-  const profile: PagePlannerProfile = subject === "math" ? "math" : "default";
+  const profile: PagePlannerProfile =
+    subject === "chemistry"
+      ? "chemistry"
+      : subject === "math"
+          ? "math"
+          : subject === "chinese"
+            ? "chinese"
+            : subject === "english"
+              ? "english"
+              : "default";
   const chunks = buildSemanticChunks(parseResult, profile, outlineProfile);
 
   return {
     documentTitle: parseResult.title,
     sourceType: parseResult.sourceType,
     subject,
-    plannerMode: outlineProfile ? "outline_profile_chunk_pagination_v1" : subject === "math" ? "math_classroom_rhythm_pagination_v1" : "semantic_chunk_pagination_v1",
+    englishLessonType: subject === "english" ? englishLessonTypeLabel(englishLessonType) : undefined,
+    plannerMode: outlineProfile
+      ? "outline_profile_chunk_pagination_v1"
+        : subject === "chemistry"
+        ? "chemistry_classroom_pagination_v1"
+        : subject === "biology"
+          ? "biology_classroom_pagination_v1"
+        : subject === "math"
+        ? "math_classroom_rhythm_pagination_v1"
+        : subject === "chinese"
+          ? "chinese_classroom_pagination_v1"
+          : subject === "english"
+            ? `english_${englishLessonTypeLabel(englishLessonType)}_classroom_pagination_v1`
+          : "semantic_chunk_pagination_v1",
     documentOutlineProfile: outlineProfile
       ? {
           patternSummary: outlineProfile.patternSummary,
@@ -709,10 +861,10 @@ export function collectPagePlannerPayload(
     },
     slideCapacity: {
       units: AI_SLIDE_CAPACITY_UNITS,
-      comfortableMin: subject === "math" ? 36 : 42,
-      comfortableMax: subject === "math" ? 76 : 88,
-      sparseBelow: subject === "math" ? 24 : 28,
-      denseAbove: subject === "math" ? 82 : 92
+      comfortableMin: subject === "math" ? 36 : subject === "chinese" ? 34 : 42,
+      comfortableMax: subject === "math" ? 76 : subject === "chinese" ? 78 : subject === "english" ? 82 : 88,
+      sparseBelow: subject === "math" ? 24 : subject === "chinese" ? 20 : subject === "english" ? 24 : 28,
+      denseAbove: subject === "math" ? 82 : subject === "chinese" ? 84 : subject === "english" ? 86 : 92
     },
     ...(subject === "math"
       ? {
@@ -726,6 +878,59 @@ export function collectPagePlannerPayload(
             "Math formulas and coordinate expressions are dense; prefer slightly sparser slides for readability."
           ]
         }
+      : subject === "chinese"
+        ? {
+            subjectPaginationRules: [
+              "Paginate for classroom teaching rhythm, not mechanical source paragraph structure.",
+              "Treat 导/思/议/展/评/检/用 and similar teaching-stage labels as meaningful pagination boundaries.",
+              "Keep question titles, subquestions, answer explanations, and immediately attached analysis together when possible.",
+              "Do not split a short question title away from its first body unit when both fit on one slide.",
+              "Do not leave sparse body fragments alone if they can be merged back without overflow.",
+              "Prefer readable, slightly sparser slides over filling the slide to the maximum."
+            ]
+          }
+        : {}),
+    ...(subject === "english"
+      ? {
+          subjectPaginationRules: [
+            "For English lessons, paginate by classroom skill rhythm rather than mechanical paragraph structure.",
+            ...(englishLessonType === "vocabulary"
+              ? [
+                  "This is an English vocabulary lesson: preserve the classroom cycle of word list, learning goals, word-formation guidance, guided practice, usage-in-context practice, student questions, explanation/reveal, and quick check.",
+                  "Vocabulary word-formation pages should be medium-dense row/table-like slides, not one giant blank worksheet item per slide.",
+                  "Classify each short line by role from context before choosing a slide boundary: major stage title, task title, inline exercise cue, content, answer, or analysis.",
+                  "Inline exercise cues such as circled-number items, translation labels, answer labels, vocabulary headwords, and short word/phrase labels must stay with their related item and must not become standalone title slides.",
+                  "A line that looks like a title is not necessarily a slide title. If nearby lines are examples, blanks, answers, translations, or explanations, treat the line as an inline cue unless it clearly opens a new classroom stage."
+                ]
+              : englishLessonType === "extensive_reading"
+                ? [
+                    "This is an English extensive-reading lesson: prioritize prediction, skimming, main idea, structure, scanning tasks, and output discussion."
+                  ]
+                : englishLessonType === "intensive_reading"
+                  ? [
+                      "This is an English intensive-reading lesson: prioritize paragraph-by-paragraph reading, sentence analysis, language points, translation/paraphrase, and consolidation."
+                    ]
+                  : []),
+            "Keep Lead-in/Warm-up, Pre-reading, While-reading, Post-reading, Listening, Speaking, Writing, Grammar, Vocabulary, Practice, Summary, and Homework as recognizable teaching units.",
+            "Do not isolate a short skill heading such as Reading, Grammar, Vocabulary, Practice, or Summary when its first related instruction or example can fit.",
+            "Use semantic role judgment rather than surface formatting alone: Word heading styles can be wrong. A short heading-like line inside exercises should be grouped with its local content.",
+            "Keep exercise stems, blanks, A/B/C/D options, matching items, and answer prompts together whenever capacity allows.",
+            "Keep vocabulary/phrase lists with their pronunciation, meaning, example sentence, or usage note when readable.",
+            "Keep grammar explanations with the immediate example sentence and first practice item when capacity allows.",
+            "Prefer readable medium-density slides for reading passages and exercises; split at skill or task boundaries when a passage becomes dense."
+          ]
+        }
+      : subject === "biology"
+        ? {
+            subjectPaginationRules: [
+              "For biology classroom and practice/check content, treat each multiple-choice question as one question unit whenever possible.",
+              "A question unit includes the stem, any immediately following image/table/formula/diagram, and the A/B/C/D options.",
+              "Question stems may begin with [典例], [典例1], [例题], [练习], may contain wording like 下列...的是( ) / 正确的是( ) / 错误的是( ), or may be followed immediately by A/B/C/D options.",
+              "If the stem, support visual/table/formula, and A-D options can fit on one slide, they must stay on the same slide.",
+              "Do not leave a stem on one slide and move only some options to the next slide if starting the whole question unit on a new slide would fit.",
+              "答案 and 解析 are not part of the question unit and may go on later slides, but do not combine a previous answer/analysis with the next question stem in a way that forces the next question's options to split."
+            ]
+          }
       : {}),
     candidateTemplates: compactTemplateCandidates,
     chunks: chunks.map((chunk, index) => ({
@@ -871,6 +1076,7 @@ export async function planSlidesWithModel(params: {
   logger: TaskLogger;
   parseResult: DocumentParseResult;
   subject?: GenerateRequest["subject"];
+  englishLessonType?: GenerateRequest["englishLessonType"];
   outlineProfile?: DocumentOutlineProfile;
 }): Promise<{ pagePlan: AiPagePlan; usedModel: boolean; fallbackReason?: string }> {
   const provider = resolveProviderConfig(params.layoutModel, params.providerCredentials);
@@ -901,7 +1107,8 @@ export async function planSlidesWithModel(params: {
   });
 
   const subject = params.subject ?? "chemistry";
-  const mathPromptRules =
+  const englishLessonType = subject === "english" ? params.englishLessonType : undefined;
+  const subjectPromptRules =
     subject === "math"
       ? [
           "For math documents, paginate for classroom teaching rhythm.",
@@ -912,7 +1119,36 @@ export async function planSlidesWithModel(params: {
           "Do not mix a trailing 展 note with the start of 五评/知识点 unless there is no substantive content on either side.",
           "Math formulas are dense; prefer readable, slightly sparser slides over filling the slide to the maximum."
         ]
-      : [];
+      : subject === "chinese"
+        ? [
+            "For Chinese documents, paginate for classroom teaching rhythm.",
+            "Major teaching stages such as 导, 思, 议, 展, 评, 检, and 用 should usually start a new rhythm section.",
+            "Keep question titles, numbered subquestions, answer explanations, and immediate analysis together whenever capacity allows.",
+            "Do not leave a short title, prompt line, or question stem alone when its first body unit fits on the same slide.",
+            "Do not split a short answer or analysis continuation away from its surrounding content unless overflow is unavoidable.",
+            "Prefer readable, slightly sparser slides over filling the slide to the maximum."
+          ]
+        : subject === "english"
+          ? [
+              "For English lessons, paginate around skill stages: Lead-in/Warm-up, Pre-reading, While-reading, Post-reading, Listening, Speaking, Writing, Grammar, Vocabulary, Practice, Summary, and Homework.",
+              ...(englishLessonType === "vocabulary"
+                ? [
+                    "This English lesson subtype is vocabulary. Preserve a vocabulary classroom cycle: word list, goals, method guidance, guided word-formation practice, context practice, question/confusion, reveal/explanation, and check.",
+                    "Use medium-dense row-like grouping for vocabulary and word-formation items; avoid sparse one-item or two-item slides when several short rows fit.",
+                    "Before treating a short line as a slide title, decide its role from context: major stage title, task title, inline exercise cue, content, answer, or analysis.",
+                    "Circled-number cues, translation labels, answer labels, vocabulary headwords, and short word/phrase labels inside exercises are inline cues. They must stay with the related examples, blanks, answers, and explanations."
+                  ]
+                : englishLessonType === "extensive_reading"
+                  ? ["This English lesson subtype is extensive reading. Preserve prediction/skimming/main idea/structure/scanning/output rhythm."]
+                  : englishLessonType === "intensive_reading"
+                    ? ["This English lesson subtype is intensive reading. Preserve close reading, sentence analysis, language points, translation/paraphrase, and consolidation rhythm."]
+                    : []),
+              "Keep reading/listening task instructions with the first related question or activity when capacity allows.",
+              "Keep grammar or vocabulary headings with examples and the first practice item when readable.",
+              "Keep exercise stems, blanks, matching items, and A/B/C/D options together whenever capacity allows.",
+              "Avoid title-only slides for short headings like Reading, Grammar, Vocabulary, Practice, or Summary."
+            ]
+        : [];
   const systemPrompt = [
     "You are a PPT pagination editor for faithful document conversion.",
     "Your job is to paginate semantic chunks, not raw block lists.",
@@ -940,13 +1176,13 @@ export async function planSlidesWithModel(params: {
     "Images, tables, diagrams, and their explanatory text should stay together whenever possible.",
     "Do not leave a topic/subtopic chunk alone at the bottom of a previous slide without its own content unless it is a true standalone cover.",
     "Do not isolate a dense table or heavy visual chunk from its immediately preceding task/topic chunk.",
-    ...mathPromptRules,
+    ...subjectPromptRules,
     "Reading order is the top priority, but you should still optimize the whole deck for semantic coherence and page balance.",
     "Use the order-preserving template IDs when you provide templateId: titleThenBodyCompact, titleThenTableCompact, titleThenVisualCompact, stackedReadingOrderCompact, visualOnlyPage, sectionCover, objectiveCards, twoColumnVisualFocus, tableFocus, practiceBoard, summaryBoard.",
     "Return strict JSON only with shape: {\"slides\":[{\"titleBlockId\":\"optional block id\",\"chunkIds\":[\"semantic chunk ids\"],\"teacherNoteIds\":[\"teacher-note block ids\"],\"templateId\":\"optional candidate template id\",\"reason\":\"short grouping reason\"}],\"warnings\":[]}.",
     "The reason field is for audit only and must not be used as slide content."
   ].join("\n");
-  const userPrompt = JSON.stringify(collectPagePlannerPayload(params.parseResult, subject, params.outlineProfile));
+  const userPrompt = JSON.stringify(collectPagePlannerPayload(params.parseResult, subject, params.outlineProfile, englishLessonType));
 
   try {
     const response = await client.chat.completions.create({

@@ -71,7 +71,7 @@ type DocxSequenceItem =
       text: string;
       formula?: { ommlXml: string; textFallback: string; displayMode: "inline" | "block"; formulaType: "math" | "chemistry" };
       inlineSegments?: Array<
-        | { kind: "text"; text: string }
+        | { kind: "text"; text: string; underline?: boolean }
         | {
             kind: "formula";
             text: string;
@@ -192,6 +192,11 @@ function isNumericEnumeratedTopic(text: string) {
   return /^\d+[、.．]/.test(semantic) && !isLongEnumeratedInstructionText(text);
 }
 
+function isBiologyNumberedBodyTopic(text: string) {
+  const semantic = normalizeForSemanticDetection(text);
+  return /^\d+[、.．]/.test(semantic) && !/[?？]|[A-D][、.．]/.test(semantic) && semantic.length >= 6 && semantic.length <= 28;
+}
+
 function isBracketedNumericTopic(text: string) {
   const semantic = normalizeForSemanticDetection(text);
   return /^[（(]\d+[)）]/.test(semantic);
@@ -204,12 +209,149 @@ function isHierarchicalNumericHeading(text: string) {
 
 function isAlphabeticEnumeratedHeading(text: string) {
   const semantic = normalizeForSemanticDetection(text);
+  if (/^[A-D][.．、]/.test(semantic) || /^[A-D][)）]/.test(semantic)) {
+    return false;
+  }
   return /^[a-zA-Z][.．、][^a-zA-Z0-9]?/.test(semantic);
 }
 
 function isCircledOrdinalTitle(text: string) {
   const semantic = normalizeForSemanticDetection(text);
-  return /^[①②③④⑤⑥⑦⑧⑨⑩]/.test(semantic);
+  return /^[①②③④⑤⑥⑦⑧⑨⑩]\s*(?:[:：]?\s*[\u4e00-\u9fff]{1,8}|[\u4e00-\u9fff]{1,8})$/.test(semantic);
+}
+
+function isCircledOrdinalInstructionText(text: string) {
+  const semantic = normalizeForSemanticDetection(text);
+  if (!/^[①②③④⑤⑥⑦⑧⑨⑩]/.test(semantic)) {
+    return false;
+  }
+  const body = semantic.slice(1);
+  if (!body) {
+    return false;
+  }
+  if (/_{2,}/.test(body)) {
+    return true;
+  }
+  return /^(?:建立|通过|把|将|用|由|按|根据|结合|分析|研究|证明|设|令|记|求|求出|写出|完成|判断|说明|尝试)/.test(body);
+}
+
+function isEnglishExerciseBodyLine(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  const startsWithCircledOrdinal = /^[①②③④⑤⑥⑦⑧⑨⑩]/.test(normalized);
+  const startsWithNumericOrdinal = /^(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[.．、])/.test(normalized);
+  if (!startsWithCircledOrdinal && !startsWithNumericOrdinal) {
+    return false;
+  }
+  const body = normalized
+    .replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/, "")
+    .replace(/^(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[.．、])\s*/, "");
+  if (!body) {
+    return false;
+  }
+  const englishLetterCount = (body.match(/[A-Za-z]/g) ?? []).length;
+  return (
+    englishLetterCount >= 12 &&
+    (/_{2,}|translate|fill in|complete|choose|match|rewrite|answer/i.test(body) ||
+      /[.?!,]/.test(body) ||
+      body.length >= 36)
+  );
+}
+
+function isEnglishPracticeCueBodyLine(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  if (/^(?:[①②③④⑤⑥⑦⑧⑨⑩]|\(?\d{1,2}\)?[.．、]?)[\s]*【?\s*翻译\s*】?[:：]?$/.test(normalized)) {
+    return true;
+  }
+  if (/^(?:[①②③④⑤⑥⑦⑧⑨⑩]|\(?\d{1,2}\)?[.．、]?)[\s]+[A-Za-z][A-Za-z' -]{1,40}$/.test(normalized)) {
+    return true;
+  }
+  if (/^[A-Za-z][A-Za-z' -]{1,40}\s*\([^)]+\)$/.test(normalized)) {
+    return true;
+  }
+  if (/^(?:答案及解析|解析|答案)\s*[:：]?$/.test(normalized)) {
+    return true;
+  }
+  if (/^(?:\(?\d{1,2}\)?[.．、]?|[①②③④⑤⑥⑦⑧⑨⑩])\s*【?[^】]{1,10}】?$/.test(normalized)) {
+    return true;
+  }
+  if (/^(?:answer key|answers?|analysis|translation|translate)\s*[:：]?$/i.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
+function isEnglishNumberedCueLine(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return false;
+  }
+  const numberedPrefix = /^(?:\(?\d{1,2}\)?[.．、]?|[①②③④⑤⑥⑦⑧⑨⑩]|[IVXivx]+[.．、])\s*/.exec(normalized);
+  if (!numberedPrefix) {
+    return false;
+  }
+  const body = normalized.slice(numberedPrefix[0].length).trim();
+  if (!body || body.length > 48) {
+    return false;
+  }
+  if (/^(?:【?翻译】?|答案(?:及解析)?|解析|translate|translation|answer key|answers?)\s*[:：]?$/i.test(body)) {
+    return true;
+  }
+  return /^[A-Za-z][A-Za-z' -]{1,32}$/.test(body);
+}
+
+function isEnglishLexicalCueBodyLine(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized || normalized.length > 100) {
+    return false;
+  }
+  if (/^(?:答案及解析|解析|答案)\s*[:：]?$/.test(normalized)) {
+    return true;
+  }
+  if (/^[A-Za-z][A-Za-z' -]{0,40}\s*\((?:[^)]{1,24})\)$/.test(normalized)) {
+    return true;
+  }
+  return /^[A-Za-z][A-Za-z' -]{0,40}\s*\/[^/]{1,24}\/$/.test(normalized);
+}
+
+function isEnglishVocabularyEntryBodyLine(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized || normalized.length > 140) {
+    return false;
+  }
+  const body = normalized
+    .replace(/^(?:\(?\d{1,2}\)?[.\uFF0E\u3001]?|[①②③④⑤⑥⑦⑧⑨⑩])\s*/, "")
+    .replace(/^[*•]\s*/, "")
+    .trim();
+  if (!body || !/[\u4e00-\u9fff]/.test(body)) {
+    return false;
+  }
+  return /^(?:[A-Za-z][A-Za-z'/-]*)(?:\s+[A-Za-z][A-Za-z'/-]*){0,5}\s+(?:(?:n|v|vi|vt|adj|adv|prep|conj|pron|num|art|int|aux)\.)/.test(body);
+}
+
+function isEnglishVocabularyEntryBodyLineStrict(text: string) {
+  const normalized = cleanText(text).replace(/\s+/g, " ").trim();
+  if (!normalized || normalized.length > 140) {
+    return false;
+  }
+  const body = normalized
+    .replace(/^(?:\(?\d{1,2}\)?[.\uFF0E\u3001]?|[①②③④⑤⑥⑦⑧⑨⑩])\s*/, "")
+    .replace(/^[*•]\s*/, "")
+    .trim();
+  if (!body || !/[\u4e00-\u9fff]/.test(body)) {
+    return false;
+  }
+  const compactPosEntry =
+    /^(?:[A-Za-z][A-Za-z'/-]*)(?:\s+[A-Za-z][A-Za-z'/-]*){0,5}(?:\s*)(?:n|v|vi|vt|vz|adj|adv|prep|conj|pron|num|art|int|aux)\.[\u4e00-\u9fff(（]/i;
+  if (compactPosEntry.test(body)) {
+    return true;
+  }
+  return /^(?:[A-Za-z][A-Za-z'/-]*)(?:\s+[A-Za-z][A-Za-z'/-]*){1,5}\s+[\u4e00-\u9fff(（]/.test(body);
 }
 
 function stripHeadingPrefix(text: string) {
@@ -301,6 +443,15 @@ function isCueLikePromptTitle(text: string) {
 
 function isPromptTitle(text: string) {
   const semantic = normalizeForSemanticDetection(text);
+  if (
+    isEnglishExerciseBodyLine(text) ||
+    isEnglishPracticeCueBodyLine(text) ||
+    isEnglishNumberedCueLine(text) ||
+    isEnglishVocabularyEntryBodyLineStrict(text) ||
+    isEnglishLexicalCueBodyLine(text)
+  ) {
+    return false;
+  }
   return (
     /^(导思|自由展|总结|小结|提示|任务)[:：]/.test(semantic) ||
     isChineseTeachingPromptTitle(text) ||
@@ -361,6 +512,14 @@ function detectTextSemanticRole(text: string, blockKind: SourceBlock["blockKind"
   if (detectVisibility(text) === "teacherNote") return "teacherNote";
   if (detectVisibility(text) === "ignore") return "ignore";
   if (blockKind !== "title") return "bodyText";
+  if (
+    isEnglishExerciseBodyLine(text) ||
+    isEnglishPracticeCueBodyLine(text) ||
+    isEnglishNumberedCueLine(text) ||
+    isEnglishVocabularyEntryBodyLineStrict(text) ||
+    isEnglishLexicalCueBodyLine(text)
+  ) return "bodyText";
+  if (isChineseLessonTitleText(text)) return "moduleTitle";
   if (isStageTitleText(text, tag)) return "stageTitle";
   if (isEvaluationTaskTitle(text)) return "taskTitle";
   if (isModuleTitle(text)) return normalizeForSemanticDetection(text).includes("知识清单") ? "summaryTitle" : "moduleTitle";
@@ -400,13 +559,26 @@ function defaultSemanticRole(block: DraftSourceBlock): SemanticRole {
 
 function enrichSourceBlock(block: DraftSourceBlock): SourceBlock {
   const semanticRole = block.semanticRole ?? defaultSemanticRole(block);
+  const normalizedBlockKind =
+    block.blockKind === "title" &&
+    semanticRole === "bodyText" &&
+    (
+      isEnglishExerciseBodyLine(block.rawText) ||
+      isEnglishPracticeCueBodyLine(block.rawText) ||
+      isEnglishNumberedCueLine(block.rawText) ||
+      isEnglishVocabularyEntryBodyLineStrict(block.rawText) ||
+      isEnglishLexicalCueBodyLine(block.rawText)
+    )
+      ? "paragraph"
+      : block.blockKind;
   return {
     ...block,
+    blockKind: normalizedBlockKind,
     semanticRole,
-    titleKind: block.titleKind ?? detectTitleKind(block.rawText, block.blockKind),
+    titleKind: normalizedBlockKind === "title" ? block.titleKind ?? detectTitleKind(block.rawText, normalizedBlockKind) : undefined,
     topicStart: block.topicStart ?? ((semanticRole === "topicTitle" && (block.headingLevel ?? 0) <= 2) || semanticRole === "summaryTitle"),
     taskLevel: block.taskLevel ?? (semanticRole === "taskTitle" ? 2 : semanticRole === "stageTitle" ? 1 : 0),
-    visualWeight: block.visualWeight ?? detectVisualWeight(block.blockKind, block.rawText, block.table),
+    visualWeight: block.visualWeight ?? detectVisualWeight(normalizedBlockKind, block.rawText, block.table),
     clusterId: block.clusterId
   };
 }
@@ -414,6 +586,19 @@ function enrichSourceBlock(block: DraftSourceBlock): SourceBlock {
 function isSemanticTitle(text: string) {
   const semantic = normalizeForSemanticDetection(text);
   if (!semantic) {
+    return false;
+  }
+  if (isEnglishVocabularyEntryBodyLineStrict(text)) {
+    return false;
+  }
+  if (isCircledOrdinalInstructionText(text)) {
+    return false;
+  }
+  const isLongEnumeratedKnowledgeLine =
+    (/^[①②③④⑤⑥⑦⑧⑨⑩]/.test(semantic) || /^\d+[、.．]/.test(semantic)) &&
+    /[:：]/.test(semantic) &&
+    semantic.length >= 20;
+  if (isLongEnumeratedKnowledgeLine) {
     return false;
   }
   return (
@@ -433,6 +618,17 @@ function isSemanticTitle(text: string) {
 
 function isChineseLessonHeading(text: string) {
   return isSemanticTitle(text);
+}
+
+function isChineseLessonTitleText(text: string) {
+  const semantic = normalizeForSemanticDetection(text);
+  if (!semantic || semantic.length > 40) {
+    return false;
+  }
+  if (isSemanticTitle(text) || /[。！？；，]/.test(semantic)) {
+    return false;
+  }
+  return /(?:第[一二三四五六七八九十\d]+课时|课时)[）)]?$/.test(semantic) || /[《》]/.test(semantic);
 }
 
 function detectHeadingStrength(text: string, blockKind: SourceBlock["blockKind"], tag?: string) {
@@ -466,6 +662,7 @@ function detectHeadingSemantics(text: string, blockKind: SourceBlock["blockKind"
   const isPromptSubTitle = isBracketedNumericTopic(text) || isHierarchicalNumericHeading(text) || isAlphabeticEnumeratedHeading(text);
   const isOrdinalPromptTitle = isCircledOrdinalTitle(text);
   const isTeachingPromptTitle = isChineseTeachingPromptTitle(text);
+  const isChineseLessonTitle = isChineseLessonTitleText(text);
   const isSemanticSubTitle =
     semantic.startsWith("总结") ||
     semantic.startsWith("知识清单") ||
@@ -473,7 +670,16 @@ function detectHeadingSemantics(text: string, blockKind: SourceBlock["blockKind"
     semantic.startsWith("检测") ||
     semantic.startsWith("课堂小结");
 
-  if (isHtmlMajor || isStageTitle) {
+  if (isHtmlMajor || isChineseLessonTitle) {
+    return {
+      headingStrength: "strong" as const,
+      headingLevel: 1 as const,
+      pageBreakPolicy: "hard" as const,
+      sectionBoundary: true
+    };
+  }
+
+  if (isStageTitle) {
     return {
       headingStrength: "strong" as const,
       headingLevel: 1 as const,
@@ -497,6 +703,15 @@ function detectHeadingSemantics(text: string, blockKind: SourceBlock["blockKind"
       headingLevel: 2 as const,
       pageBreakPolicy: "hard" as const,
       sectionBoundary: true
+    };
+  }
+
+  if (isBiologyNumberedBodyTopic(text)) {
+    return {
+      headingStrength: "none" as const,
+      headingLevel: 0 as const,
+      pageBreakPolicy: "auto" as const,
+      sectionBoundary: false
     };
   }
 
@@ -545,7 +760,17 @@ function detectHeadingSemantics(text: string, blockKind: SourceBlock["blockKind"
 }
 
 function classifyTextBlock(text: string, tag?: string) {
-  const blockKind = /^h[1-6]$/.test(tag ?? "") || isSemanticTitle(text) || isChineseLessonHeading(text) ? ("title" as const) : ("paragraph" as const);
+  const forceParagraph =
+    isEnglishExerciseBodyLine(text) ||
+    isEnglishPracticeCueBodyLine(text) ||
+    isEnglishNumberedCueLine(text) ||
+    isEnglishVocabularyEntryBodyLineStrict(text) ||
+    isEnglishLexicalCueBodyLine(text);
+  const blockKind =
+    !forceParagraph &&
+    (/^h[1-6]$/.test(tag ?? "") || isSemanticTitle(text) || isChineseLessonHeading(text) || isChineseLessonTitleText(text))
+      ? ("title" as const)
+      : ("paragraph" as const);
   const headingSemantics = detectHeadingSemantics(text, blockKind, tag);
   const semanticRole = detectTextSemanticRole(text, blockKind, tag);
   return {
@@ -754,6 +979,7 @@ function alignSiblingOrdinalHeadingLevels(blocks: SourceBlock[]) {
 
 type HeadingStyleFamily =
   | "stage"
+  | "lesson_title"
   | "module"
   | "html_h1"
   | "html_h2"
@@ -792,6 +1018,9 @@ function detectHeadingStyleFamily(block: SourceBlock): HeadingStyleFamily | unde
   if (block.semanticRole === "stageTitle" || isStageTitleText(block.rawText)) {
     return "stage";
   }
+  if (isChineseLessonTitleText(block.rawText)) {
+    return "lesson_title";
+  }
   if (isModuleTitle(block.rawText)) {
     return "module";
   }
@@ -824,7 +1053,7 @@ function isExplicitTopLevelHeading(block: SourceBlock) {
     return false;
   }
   const family = detectHeadingStyleFamily(block);
-  return family === "stage" || family === "html_h1" || block.semanticRole === "stageTitle";
+  return family === "stage" || family === "lesson_title" || family === "html_h1" || block.semanticRole === "stageTitle";
 }
 
 function isAdaptiveStructuralFamily(family?: HeadingStyleFamily) {
@@ -844,7 +1073,7 @@ function applyHeadingSemanticLevel(block: SourceBlock, headingLevel: 1 | 2 | 3) 
   }
 
   const semanticRole =
-    headingLevel === 1 && block.titleKind === "structural" && block.semanticRole !== "moduleTitle"
+    headingLevel === 1 && block.titleKind === "structural" && block.semanticRole !== "moduleTitle" && !isChineseLessonTitleText(block.rawText)
       ? ("stageTitle" as const)
       : block.semanticRole === "stageTitle" && headingLevel > 1
         ? ("topicTitle" as const)
@@ -1227,6 +1456,128 @@ function normalizeDocxInlineText(text: string) {
   return normalizeInlineNodeText(text.replace(/\u00ad/g, ""));
 }
 
+function isUnderlinedRun(node: unknown) {
+  const run = getXmlLocalName(node) === "r" ? node : getAncestorXmlElement(node, "r");
+  const rPr = run ? getFirstXmlElementChild(run, "rPr") : getFirstXmlElementChild(node, "rPr");
+  if (!rPr) {
+    return false;
+  }
+  const underline = findFirstXmlElement(rPr, (child) => getXmlLocalName(child) === "u");
+  if (!underline) {
+    return false;
+  }
+  const value = getXmlAttribute(underline, "val") ?? getXmlAttribute(underline, "w:val");
+  return value !== "none";
+}
+
+function getXmlParentNode(node: unknown) {
+  return (node as { parentNode?: unknown } | null)?.parentNode;
+}
+
+function getAncestorXmlElement(node: unknown, localName: string) {
+  let current = getXmlParentNode(node);
+  while (current) {
+    if (getXmlNodeType(current) === 1 && getXmlLocalName(current) === localName) {
+      return current;
+    }
+    current = getXmlParentNode(current);
+  }
+  return undefined;
+}
+
+function visibleUnderlinedBlankText(text: string) {
+  if (/^\s+$/.test(text)) {
+    return "_".repeat(Math.max(4, Math.min(16, text.length * 2)));
+  }
+  const normalized = normalizeDocxInlineText(text);
+  if (!/\s{2,}/.test(text)) {
+    return normalized;
+  }
+  return text
+    .replace(/\s{2,}/g, (blank) => "_".repeat(Math.max(4, Math.min(18, blank.length * 2))))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitDocxUnderlineText(rawText: string, underlined: boolean) {
+  const normalized = underlined ? visibleUnderlinedBlankText(rawText) : normalizeDocxInlineText(rawText);
+  if (!normalized) {
+    return [];
+  }
+  if (!underlined) {
+    return [{ kind: "text" as const, text: normalized, underline: false }];
+  }
+
+  const parts: Array<{ kind: "text"; text: string; underline?: boolean; blankLine?: boolean }> = [];
+  const pattern = /_+/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(normalized))) {
+    if (match.index > lastIndex) {
+      const prefix = cleanText(normalized.slice(lastIndex, match.index));
+      if (prefix) {
+        parts.push({ kind: "text", text: prefix, underline: true });
+      }
+    }
+    parts.push({ kind: "text", text: match[0], underline: true, blankLine: true });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < normalized.length) {
+    const suffix = cleanText(normalized.slice(lastIndex));
+    if (suffix) {
+      parts.push({ kind: "text", text: suffix, underline: true });
+    }
+  }
+  return parts.length > 0 ? parts : [{ kind: "text" as const, text: cleanText(normalized), underline: true }];
+}
+
+function shouldKeepSuspiciousUnderlineText(text: string) {
+  const cleaned = cleanText(text);
+  if (!cleaned) {
+    return false;
+  }
+  if (/[，。；：、！？]/.test(cleaned)) {
+    return false;
+  }
+  return cleaned.length <= 12;
+}
+
+function shrinkSuspiciousUnderlineSegments(
+  segments: Array<
+    | { kind: "text"; text: string; underline?: boolean; blankLine?: boolean }
+    | {
+        kind: "formula";
+        text: string;
+        formula: { ommlXml: string; textFallback: string; displayMode: "inline" | "block"; formulaType: "math" | "chemistry" };
+      }
+    | {
+        kind: "image";
+        text: string;
+        imageRef: string;
+        width?: number;
+        height?: number;
+      }
+  >
+) {
+  const textSegments = segments.filter((segment): segment is Extract<typeof segments[number], { kind: "text" }> => segment.kind === "text");
+  const underlinedText = textSegments.filter((segment) => Boolean(segment.underline) && !segment.blankLine);
+  if (underlinedText.length === 0) {
+    return segments;
+  }
+  const hasSuspiciousLongUnderline = underlinedText.some((segment) => !shouldKeepSuspiciousUnderlineText(segment.text));
+  const hasShortUnderlineCandidate = underlinedText.some((segment) => shouldKeepSuspiciousUnderlineText(segment.text));
+  if (!hasSuspiciousLongUnderline || !hasShortUnderlineCandidate) {
+    return segments;
+  }
+
+  return segments.map((segment) => {
+    if (segment.kind !== "text" || !segment.underline || segment.blankLine) {
+      return segment;
+    }
+    return shouldKeepSuspiciousUnderlineText(segment.text) ? segment : { ...segment, underline: false };
+  });
+}
+
 function toPointsFromEmu(value: string | undefined) {
   const parsed = value ? Number.parseFloat(value) : NaN;
   if (!Number.isFinite(parsed) || parsed <= 0) {
@@ -1515,9 +1866,10 @@ function extractWordInlineText(node: unknown): string {
 
   switch (localName) {
     case "t":
-    case "instrText":
     case "delText":
       return getXmlText(node);
+    case "instrText":
+      return "";
     case "tab":
       return " ";
     case "br":
@@ -1612,7 +1964,7 @@ function extractStandaloneOmmlFormula(node: unknown) {
 
 function buildDocxParagraphInlineSegments(node: unknown, numbering?: DocxNumberingContext) {
   const segments: Array<
-    | { kind: "text"; text: string }
+    | { kind: "text"; text: string; underline?: boolean }
     | {
         kind: "formula";
         text: string;
@@ -1637,7 +1989,7 @@ function buildDocxParagraphInlineSegments(node: unknown, numbering?: DocxNumberi
       previous.text = cleanText(`${previous.text}${normalized}`);
       return;
     }
-    segments.push({ kind: "text", text: normalized });
+    segments.push({ kind: "text", text: normalized, underline: false });
   };
 
   const walkNode = (current: unknown) => {
@@ -1665,9 +2017,13 @@ function buildDocxParagraphInlineSegments(node: unknown, numbering?: DocxNumberi
       case "fldChar":
         return;
       case "t":
+      case "delText": {
+        const underlined = isUnderlinedRun(current);
+        const rawText = getXmlText(current);
+        segments.push(...splitDocxUnderlineText(rawText, underlined));
+        return;
+      }
       case "instrText":
-      case "delText":
-        pushTextSegment(getXmlText(current));
         return;
       case "tab":
         pushTextSegment(" ");
@@ -1729,18 +2085,27 @@ function buildDocxParagraphInlineSegments(node: unknown, numbering?: DocxNumberi
   if (prefix) {
     const first = segments[0];
     if (!first) {
-      segments.push({ kind: "text", text: prefix });
+      segments.push({ kind: "text", text: prefix, underline: false });
     } else if (first.kind === "text") {
       if (!first.text.startsWith(prefix)) {
         first.text = cleanText(`${prefix}${first.text}`);
       }
     } else {
-      segments.unshift({ kind: "text", text: prefix });
+      segments.unshift({ kind: "text", text: prefix, underline: false });
     }
   }
 
-  return segments
-    .map((segment) => (segment.kind === "text" ? { ...segment, text: cleanText(segment.text) } : segment))
+  return shrinkSuspiciousUnderlineSegments(segments)
+    .map((segment) =>
+      segment.kind === "text"
+        ? {
+            ...segment,
+            text: segment.underline && /^_+$/.test(segment.text) ? segment.text : cleanText(segment.text),
+            underline: Boolean(segment.underline),
+            blankLine: Boolean((segment as { blankLine?: boolean }).blankLine)
+          }
+        : segment
+    )
     .filter((segment) => segment.kind === "formula" || segment.text);
 }
 
@@ -2008,7 +2373,11 @@ async function parseDocx(params: ParseParams): Promise<DocumentParseResult> {
         ?.map((segment) => {
           if (segment.kind === "text" || segment.kind === "formula") {
             return segment.kind === "text"
-              ? segment
+              ? {
+                  kind: "text" as const,
+                  text: segment.text,
+                  underline: segment.underline ? true : undefined
+                }
               : {
                   kind: "formula" as const,
                   text: segment.text,

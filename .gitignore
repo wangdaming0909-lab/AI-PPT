@@ -5,3 +5,7 @@ node_modules
 *.log
 tsconfig.tsbuildinfo
 .env.local
+/.tmp*/
+/tmp/
+/uploads/
+/restore-backups/
